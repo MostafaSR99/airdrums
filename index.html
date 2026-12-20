@@ -53,8 +53,8 @@ ol li::before{content:counter(s);display:grid;place-items:center;width:30px;heig
 .hud{position:fixed;z-index:3;display:flex;gap:10px;align-items:flex-start}
 #stats{top:calc(12px + var(--safe-t));left:calc(12px + var(--safe-l));flex-direction:column;gap:0;padding:8px 12px;border-radius:12px;
   background:rgba(13,14,17,.72);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);font-size:13px;font-variant-numeric:tabular-nums}
-#track.ok{color:#69db7c}#track.no{color:#ffa94d}
-#tools{top:calc(12px + var(--safe-t));right:calc(12px + var(--safe-r))}
+#stats .ok{color:#69db7c}#stats .no{color:#ffa94d}
+#tools{top:calc(12px + var(--safe-t));right:calc(12px + var(--safe-r));gap:16px}
 .icon{width:48px;height:48px;border-radius:50%;border:0;display:grid;place-items:center;background:rgba(13,14,17,.72);
   backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 .icon svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
@@ -70,6 +70,12 @@ ol li::before{content:counter(s);display:grid;place-items:center;width:30px;heig
 #panel .hint{flex-basis:100%;margin:0;font-size:13px;color:var(--mute)}
 #panel label.f{flex:1 1 150px}
 #panel label.m{flex:0 1 auto}
+#panel{max-height:52vh;overflow-y:auto}
+#tapeOpts{flex:1 1 320px;align-items:center}
+#tapeOpts label.f{flex:1 1 140px}
+.swatch{width:28px;height:28px;border-radius:50%;border:2px solid var(--line);flex:none}
+label.chk{display:flex;align-items:center;gap:8px;min-height:44px;font-size:14px;font-weight:600}
+label.chk input{width:22px;height:22px;accent-color:var(--hot)}
 .row{display:flex;gap:8px;flex:none}
 #panel.top{bottom:auto;top:calc(70px + var(--safe-t))}
 @media(max-height:500px){#panel .hint{display:none}#start{padding-top:calc(14px + var(--safe-t));padding-bottom:calc(14px + var(--safe-b))}
@@ -96,9 +102,9 @@ select{min-height:44px;border-radius:12px;border:1px solid var(--line);backgroun
       <p class="lead">Grab your sticks. The camera watches your arms and feet and plays whichever drum you hit.</p>
       <ol>
         <li><span>Turn the phone sideways and stand it 2–3 m away at chest height, so your whole body is in the picture.</span></li>
-        <li><span>Sit on a chair as if you were behind a real kit.</span></li>
-        <li><span>Tap the gear, then <b>Fit kit to me</b>. You get 5 seconds to sit back down.</span></li>
-        <li><span>Play. Tap your foot (heel up and down) inside the red Kick zone for the bass drum.</span></li>
+        <li><span>Sit on a chair as if you were behind a real kit. The kit places itself around you and follows you.</span></li>
+        <li><span>Best results: wrap bright neon tape around each stick tip, then in setup (gear) choose <b>Track coloured tape</b> and tap a tip.</span></li>
+        <li><span>Play. Right foot is the kick. Left foot is the hi-hat pedal: tap it to “chick”, lift it while hitting the hi-hat to open it.</span></li>
       </ol>
       <button class="go" id="go">Start drumming</button>
       <p id="status" role="status"></p>
@@ -134,6 +140,7 @@ select{min-height:44px;border-radius:12px;border:1px solid var(--line);backgroun
   <span id="fps">– fps</span>
   <span id="ms">– ms tracking</span>
   <span id="track" class="no">Looking for you…</span>
+  <span id="tape" class="no" hidden></span>
 </div>
 
 <div class="hud" id="tools" hidden>
@@ -152,17 +159,28 @@ select{min-height:44px;border-radius:12px;border:1px solid var(--line);backgroun
 
 <div id="panel" hidden>
   <div class="row">
-    <button class="btn primary" id="bFit">Fit kit to me</button>
-    <button class="btn" id="bReset">Reset kit</button>
-    <button class="btn" id="bMove" aria-label="Move this panel to the top" title="Move panel">⇅</button>
+    <button class="btn primary" id="bFit">Reset layout</button>
+    <button class="btn" id="bMove" aria-label="Move this panel to the top or bottom" title="Move panel">⇅</button>
+  </div>
+  <label class="f m"><span>Kit</span>
+    <select id="lefty"><option value="right">Right-handed</option><option value="left">Left-handed</option></select></label>
+  <label class="chk"><input type="checkbox" id="follow"> Kit follows me</label>
+  <label class="f m"><span>Stick tips</span>
+    <select id="tipMode"><option value="hands">Guess from hands</option><option value="tape">Track coloured tape</option></select></label>
+  <div class="row" id="tapeOpts">
+    <button class="btn" id="bSample">Set tape colour</button>
+    <span class="swatch" id="swatch" aria-hidden="true"></span>
+    <label class="f"><span>Colour match <b id="tolV"></b></span>
+      <input type="range" id="tol" min="0.5" max="2" step="0.1"></label>
   </div>
   <label class="f"><span>Sensitivity <b id="sensV"></b></span>
     <input type="range" id="sens" min="0.5" max="2.5" step="0.05"></label>
-  <label class="f"><span>Stick length <b id="stickV"></b></span>
+  <label class="f" id="stickRow"><span>Stick length guess <b id="stickV"></b></span>
     <input type="range" id="stick" min="0" max="1.4" step="0.05"></label>
   <label class="f m"><span>Tracking model</span>
     <select id="model"><option value="lite">Fast (recommended)</option><option value="full">Accurate (slower)</option></select></label>
-  <p class="hint">Drag a zone to move it, and drag its white corner to resize. Tap a zone while setup is closed to hear it.</p>
+  <p class="hint">Drag a zone to move it, and drag its white corner to resize. Tap a zone while setup is closed to hear it.
+    For real stick tracking, wrap bright neon tape around each tip, choose “Track coloured tape” and tap a tip.</p>
 </div>
 
 <script type="module" src="app.js"></script>

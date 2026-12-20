@@ -1,6 +1,11 @@
-// AirDrums web prototype.
-// Camera -> MediaPipe pose -> stroke detection -> zone lookup -> Web Audio.
+// AirDrums web version.
+// Camera -> MediaPipe pose (+ optional tape colour tracking) -> stick/foot tracks
+// -> stroke detection -> zone lookup -> Web Audio.
 import { FilesetResolver, PoseLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs';
+import { PIECE, layoutKit, DEFAULT_ANCHOR, toLive, fromLive, clampRect, zoneAt } from './kit.js';
+import { Slots, StrokeTracker, tuned, dist } from './detect.js';
+import { StickFinder } from './sticks.js';
+import { initAudio, playSound, resumeAudio } from './audio.js';
 
 const WASM_PATH = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm';
 const MODEL_URL = {
@@ -8,227 +13,49 @@ const MODEL_URL = {
   full: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
 };
 
-// ---------- Kit ----------
-
-const PIECES = [
-  { id: 'kick',    name: 'Kick',      color: '#ff4d4d', foot: true },
-  { id: 'snare',   name: 'Snare',     color: '#ff9f1c' },
-  { id: 'hihat',   name: 'Hi-hat',    color: '#ffd43b' },
-  { id: 'tom',     name: 'Tom',       color: '#51cf66' },
-  { id: 'floor',   name: 'Floor tom', color: '#38d9a9' },
-  { id: 'crash',   name: 'Crash',     color: '#4dabf7' },
-  { id: 'ride',    name: 'Ride',      color: '#748ffc' },
-  { id: 'cowbell', name: 'Cowbell',   color: '#da77f2' },
-];
-const PIECE = Object.fromEntries(PIECES.map(p => [p.id, p]));
-
-// Default layout in torso lengths relative to the hip center: [dx, dy, w, h].
-// +x is screen right (your right in the mirrored view), +y is down.
-const SPOTS = {
-  hihat:   [-1.05, -0.25, 0.60, 0.35],
-  snare:   [-0.40,  0.10, 0.60, 0.35],
-  tom:     [-0.20, -0.45, 0.50, 0.30],
-  floor:   [ 0.75,  0.15, 0.60, 0.35],
-  crash:   [-1.15, -0.90, 0.70, 0.40],
-  ride:    [ 1.15, -0.65, 0.70, 0.40],
-  cowbell: [ 0.45, -0.50, 0.40, 0.25],
-  kick:    [ 0.20,  1.10, 0.80, 0.45],
-};
-
-function clampRect(r, min = 0.04) {
-  const w = Math.min(Math.max(r.w, min), 1), h = Math.min(Math.max(r.h, min), 1);
-  return { ...r, w, h, x: Math.min(Math.max(r.x, 0), 1 - w), y: Math.min(Math.max(r.y, 0), 1 - h) };
-}
-
-function layoutKit(hip, torso, aspect) {
-  const tx = torso / aspect;
-  return PIECES.map(p => {
-    const [dx, dy, sw, sh] = SPOTS[p.id];
-    const w = sw * tx, h = sh * torso;
-    return clampRect({ id: p.id, x: hip.x + dx * tx - w / 2, y: hip.y + dy * torso - h / 2, w, h });
-  });
-}
-const defaultKit = () => layoutKit({ x: 0.5, y: 0.55 }, 0.3, 16 / 9);
-
-// ---------- Storage (optional: private mode may refuse) ----------
+// ---------- Saved state (optional: private browsing may refuse) ----------
 
 const store = {
   get(key, fallback) { try { const v = JSON.parse(localStorage.getItem(key)); return v ?? fallback; } catch { return fallback; } },
   set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} },
 };
 
-let zones = store.get('airdrums.zones.v1', null);
-if (!Array.isArray(zones) || zones.length !== PIECES.length || !zones.every(z => PIECE[z.id])) zones = defaultKit();
-const settings = Object.assign({ sensitivity: 1, stick: 0.6, model: 'lite', facing: 'user', skeleton: true },
-  store.get('airdrums.settings.v1', {}));
-const saveZones = () => store.set('airdrums.zones.v1', zones);
+const settings = Object.assign({
+  sensitivity: 1, stick: 0.6, model: 'lite', facing: 'user', skeleton: true,
+  follow: true, lefty: false, sticks: false, stickColor: null, tol: 1,
+}, store.get('airdrums.settings.v1', {}));
 const saveSettings = () => store.set('airdrums.settings.v1', settings);
 
-// ---------- Audio ----------
-
-let ctx, master;
-const buffers = {};
-
-function renderSounds(sr) {
-  const TAU = Math.PI * 2, rnd = () => Math.random() * 2 - 1;
-  const gen = (dur, f) => { const n = Math.floor(sr * dur), a = new Float32Array(n); for (let i = 0; i < n; i++) a[i] = f(i / sr); return a; };
-  const hp = (x, fc) => {
-    const rc = 1 / (TAU * fc), k = rc / (rc + 1 / sr), y = new Float32Array(x.length);
-    for (let i = 1; i < x.length; i++) y[i] = k * (y[i - 1] + x[i] - x[i - 1]);
-    return y;
-  };
-  const sq = (f, t) => ((f * t) % 1) < 0.5 ? 1 : -1;
-  const METAL = [205.3, 304.4, 369.6, 522.7, 540, 800];
-  const cymbal = (dur, decay, fc, mix, pitch) => {
-    const raw = gen(dur, t => { let m = 0; for (const f of METAL) m += sq(f * pitch, t); return (m / 6) * (1 - mix) + rnd() * mix; });
-    return hp(hp(raw, fc), fc).map((x, i) => { const t = i / sr; return x * Math.exp(-decay * t) * Math.min(1, t / 0.002); });
-  };
-  const tom = base => gen(0.6, t =>
-    Math.sin(TAU * (base * t + base * 0.6 / 12 * (1 - Math.exp(-12 * t)))) * Math.exp(-8 * t) +
-    (t < 0.01 ? rnd() * (1 - t / 0.01) * 0.2 : 0));
-
-  const raw = {
-    kick: gen(0.5, t =>
-      Math.sin(TAU * (50 * t + (110 / 30) * (1 - Math.exp(-30 * t)))) * Math.exp(-7 * t) +
-      (t < 0.004 ? rnd() * (1 - t / 0.004) * 0.4 : 0)),
-    snare: (() => {
-      const noise = hp(gen(0.3, rnd), 1500);
-      return noise.map((n, i) => { const t = i / sr;
-        return Math.sin(TAU * 185 * t) * Math.exp(-25 * t) * 0.6 + Math.sin(TAU * 330 * t) * Math.exp(-30 * t) * 0.3 + n * Math.exp(-16 * t) * 0.9; });
-    })(),
-    hihat: cymbal(0.15, 40, 7000, 0.6, 1),
-    crash: cymbal(2.0, 2.2, 4000, 0.7, 1),
-    ride: cymbal(1.8, 2.0, 3000, 0.3, 1.6).map((x, i) => { const t = i / sr;
-      return x + (Math.sin(TAU * 2400 * t) * 0.15 + Math.sin(TAU * 3700 * t) * 0.1) * Math.exp(-6 * t); }),
-    tom: tom(190),
-    floor: tom(95),
-    cowbell: hp(gen(0.4, t => (sq(587, t) + sq(845, t)) * 0.5 * (0.7 * Math.exp(-14 * t) + 0.3 * Math.exp(-4 * t))), 400),
-  };
-  const GAIN = { kick: 0.95, snare: 0.9, tom: 0.85, floor: 0.85, crash: 0.6, hihat: 0.5, ride: 0.5, cowbell: 0.5 };
-  for (const [id, data] of Object.entries(raw)) {
-    let peak = 0; for (const v of data) peak = Math.max(peak, Math.abs(v));
-    const k = GAIN[id] / (peak || 1);
-    const buf = ctx.createBuffer(1, data.length, sr);
-    buf.copyToChannel(data.map(v => v * k), 0);
-    buffers[id] = buf;
-  }
+let kit = store.get('airdrums.kit.v2', null);
+if (!kit || !Array.isArray(kit.zones) || !kit.zones.every(z => PIECE[z.id]) || kit.zones.length !== Object.keys(PIECE).length) {
+  kit = { anchor: structuredClone(DEFAULT_ANCHOR), zones: layoutKit(DEFAULT_ANCHOR.hip, DEFAULT_ANCHOR.scale, 16 / 9, settings.lefty) };
 }
-
-async function initAudio() {
-  // Lets Web Audio play even when the iPhone's silent switch is on (Safari 17+).
-  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
-  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
-  master = ctx.createGain();
-  master.gain.value = 0.85;
-  master.connect(ctx.destination);
-  renderSounds(ctx.sampleRate);
-  await ctx.resume();
-}
-
-const hitLog = []; // for testing and future stats
-function play(id, velocity) {
-  hitLog.push({ id, velocity, t: performance.now() });
-  if (hitLog.length > 200) hitLog.shift();
-  flashes[id] = { t: performance.now(), v: velocity };
-  if (!ctx || !buffers[id]) return;
-  if (ctx.state !== 'running') ctx.resume();
-  const src = ctx.createBufferSource();
-  src.buffer = buffers[id];
-  const g = ctx.createGain();
-  g.gain.value = 0.1 + 0.9 * Math.pow(Math.min(Math.max(velocity, 0), 1), 1.4);
-  src.connect(g).connect(master);
-  src.start();
-}
-
-// ---------- Hit detection ----------
-// A hit is a fast downward stroke that brakes hard or bounces back, long enough
-// to rule out tracking jitter. Speeds are in torso lengths per second.
-
-const TUNING = {
-  hand: { start: 1.4, max: 7.0, travel: 0.12 },
-  foot: { start: 0.5, max: 3.0, travel: 0.04 },
-  refractory: 0.07,
-};
-
-class StrokeTracker {
-  constructor() { this.last = null; this.vy = 0; this.inStroke = false; this.peak = 0; this.low = null; this.top = 0; this.lastHit = -Infinity; this.recent = []; }
-  update(p, t, scale, start, max, travel) {
-    this.recent.push([t, p.y]);
-    while (this.recent.length && t - this.recent[0][0] > 0.3) this.recent.shift();
-    const last = this.last; this.last = { x: p.x, y: p.y, t };
-    if (!last) return null;
-    const dt = t - last.t;
-    if (dt <= 0.001 || dt >= 0.15) { this.inStroke = false; this.vy = 0; return null; }
-
-    const vy = (p.y - last.y) / dt / Math.max(scale, 0.05); // + = downward
-    this.vy = 0.65 * vy + 0.35 * this.vy;
-
-    if (this.vy > start) {
-      if (!this.inStroke) {
-        this.inStroke = true; this.peak = 0; this.low = { x: p.x, y: p.y };
-        this.top = Math.min(...this.recent.map(r => r[1])); // where the stroke started
-      }
-      this.peak = Math.max(this.peak, this.vy);
-      if (p.y > this.low.y) this.low = { x: p.x, y: p.y };
-      return null;
-    }
-    if (!this.inStroke) return null;
-    if (p.y > this.low.y) this.low = { x: p.x, y: p.y };
-    if (this.vy >= this.peak * 0.25) return null; // still moving down
-    this.inStroke = false;
-    if ((this.low.y - this.top) / Math.max(scale, 0.05) < travel) return null;
-    if (t - this.lastHit <= TUNING.refractory) return null;
-    this.lastHit = t;
-    const n = (this.peak - start) / Math.max(max - start, 0.01);
-    return { point: this.low, velocity: 0.15 + 0.85 * Math.min(Math.max(n, 0), 1) };
-  }
-}
-
-const LIMBS = [
-  { id: 'lh', foot: false, color: '#f783ac' },
-  { id: 'rh', foot: false, color: '#3bc9db' },
-  { id: 'lf', foot: true, color: '#ffffff' },
-  { id: 'rf', foot: true, color: '#ffffff' },
-];
-const trackers = {};
-let smoothScale = null;
-
-function zoneAt(p, foot) {
-  let best = null, bestD = Infinity;
-  for (const z of zones) {
-    if (!!PIECE[z.id].foot !== foot) continue;
-    const m = 0.01;
-    if (p.x < z.x - m || p.x > z.x + z.w + m || p.y < z.y - m || p.y > z.y + z.h + m) continue;
-    const d = Math.hypot(p.x - (z.x + z.w / 2), p.y - (z.y + z.h / 2));
-    if (d < bestD) { bestD = d; best = z; }
-  }
-  return best;
-}
-
-function detectHits(pose, t) {
-  const raw = pose.scale ?? smoothScale ?? 0.3;
-  smoothScale = smoothScale == null ? raw : 0.9 * smoothScale + 0.1 * raw;
-  const s = settings.sensitivity;
-  const hits = [];
-  for (const limb of LIMBS) {
-    const p = pose.strikes[limb.id];
-    if (!p) continue; // keep state: a frame or two of blur shouldn't break a stroke
-    const tune = limb.foot ? TUNING.foot : TUNING.hand;
-    const tr = trackers[limb.id] ??= new StrokeTracker();
-    const stroke = tr.update(p, t, smoothScale, tune.start / s, tune.max, tune.travel / s);
-    if (!stroke) continue;
-    const z = zoneAt(stroke.point, limb.foot);
-    if (z) hits.push({ id: z.id, velocity: stroke.velocity, point: stroke.point, limb: limb.id });
-  }
-  return hits;
-}
+const saveKit = () => store.set('airdrums.kit.v2', kit);
 
 // ---------- Pose ----------
-// MediaPipe landmarks: 11/12 shoulders, 13/14 elbows, 15/16 wrists, 23/24 hips,
-// 25/26 knees, 27/28 ankles, 29/30 heels, 31/32 toes.
+// MediaPipe landmarks: 11/12 shoulders, 13/14 elbows, 15/16 wrists, 17/18 pinkies,
+// 19/20 index fingers, 23/24 hips, 27/28 ankles, 29/30 heels, 31/32 toes.
 
-const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24],
+const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [15, 19], [16, 20], [11, 23], [12, 24], [23, 24],
   [23, 25], [25, 27], [24, 26], [26, 28], [27, 29], [29, 31], [27, 31], [28, 30], [30, 32], [28, 32]];
+
+/** Stick tip estimate from the arm: forearm direction bent by the hand's angle (wrist snap). */
+function estimateTip(w, e, i, k, aspect) {
+  if (!e) return { x: w.x, y: w.y };
+  let dx = (w.x - e.x) * aspect, dy = w.y - e.y;
+  const fl = Math.hypot(dx, dy) || 1e-6;
+  let ux = dx / fl, uy = dy / fl;
+  const knuckles = i && k ? { x: (i.x + k.x) / 2, y: (i.y + k.y) / 2 } : i || k;
+  if (knuckles) {
+    const hx = (knuckles.x - w.x) * aspect, hy = knuckles.y - w.y, hl = Math.hypot(hx, hy);
+    if (hl > 1e-4) {
+      ux = 0.4 * ux + 0.6 * hx / hl; uy = 0.4 * uy + 0.6 * hy / hl;
+      const n = Math.hypot(ux, uy) || 1; ux /= n; uy /= n;
+    }
+  }
+  const len = fl * settings.stick;
+  return { x: w.x + ux * len / aspect, y: w.y + uy * len };
+}
 
 function readPose(lm, aspect, mirror) {
   const P = lm.map(p => ({ x: mirror ? 1 - p.x : p.x, y: p.y, v: p.visibility ?? 1 }));
@@ -237,19 +64,13 @@ function readPose(lm, aspect, mirror) {
   const sh = mid(ok(11, 0.5), ok(12, 0.5));
   const hip = mid(ok(23), ok(24));
   const scale = sh && hip ? Math.max(Math.hypot((sh.x - hip.x) * aspect, sh.y - hip.y), 0.05) : null;
-  const tip = (w, e) => (!w ? null : !e ? { x: w.x, y: w.y }
-    : { x: w.x + (w.x - e.x) * settings.stick, y: w.y + (w.y - e.y) * settings.stick });
-  return {
-    P, hip, scale,
-    strikes: {
-      lh: tip(ok(15), ok(13)),
-      rh: tip(ok(16), ok(14)),
-      // Middle of heel and toe moves for both heel-up and heel-down kicking.
-      lf: mid(ok(29), ok(31)) ?? ok(27),
-      rf: mid(ok(30), ok(32)) ?? ok(28),
-    },
-    wrists: { lh: ok(15), rh: ok(16) },
-  };
+  const arms = [[15, 13, 19, 17], [16, 14, 20, 18]].map(([w, e, i, k]) => {
+    const W = ok(w);
+    return W ? { wrist: W, tip: estimateTip(W, ok(e), ok(i), ok(k), aspect) } : null;
+  }).filter(Boolean);
+  // Middle of heel and toe moves for both heel-up and heel-down kicking.
+  const feet = [[29, 31, 27], [30, 32, 28]].map(([h, t, a]) => mid(ok(h), ok(t)) ?? ok(a)).filter(Boolean);
+  return { P, hip, scale, arms, feet };
 }
 
 // ---------- Camera + model ----------
@@ -257,10 +78,7 @@ function readPose(lm, aspect, mirror) {
 const $ = id => document.getElementById(id);
 const video = $('video'), canvas = $('stage'), g2 = canvas.getContext('2d');
 let stream = null, landmarker = null, running = false;
-let pose = null, poseTime = 0;
-const recentPoses = [];
-const flashes = {};
-const stats = { frames: [], ms: 0 };
+const finder = new StickFinder();
 
 async function startCamera() {
   stream?.getTracks().forEach(t => t.stop());
@@ -270,7 +88,7 @@ async function startCamera() {
   });
   video.srcObject = stream;
   await video.play();
-  for (const k in trackers) delete trackers[k];
+  resetTracking();
 }
 
 async function loadModel() {
@@ -285,7 +103,23 @@ async function loadModel() {
   try { landmarker = await make('GPU'); } catch (e) { console.warn('GPU failed, using CPU', e); landmarker = await make('CPU'); }
 }
 
+const aspectNow = () => (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9);
+const mirrored = () => settings.facing === 'user';
+
+/** Taped tips near the hands, in display (mirrored) coordinates. */
+function findTips(p, aspect) {
+  if (!settings.sticks || !settings.stickColor || !p.arms.length || !p.scale) return null;
+  const r = 1.1 * p.scale, mx = x => (mirrored() ? 1 - x : x);
+  const xs = p.arms.map(a => mx(a.wrist.x)), ys = p.arms.map(a => a.wrist.y);
+  const roi = { x0: Math.min(...xs) - r / aspect, x1: Math.max(...xs) + r / aspect, y0: Math.min(...ys) - r, y1: Math.max(...ys) + r };
+  return finder.find(video, roi, settings.stickColor, settings.tol)
+    .map(b => ({ x: mx(b.x), y: b.y, area: b.area }))
+    .filter(b => p.arms.some(a => dist(a.wrist, b, aspect, p.scale) < 1.1))
+    .slice(0, 3);
+}
+
 let lastVideoTime = -1;
+const stats = { frames: [], ms: 0 };
 function onFrame() {
   if (!running) return;
   if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
@@ -293,29 +127,120 @@ function onFrame() {
     const t0 = performance.now();
     let result = null;
     try { result = landmarker.detectForVideo(video, t0); } catch (e) { console.warn(e); }
+    const lm = result?.landmarks?.[0];
+    const aspect = aspectNow();
+    const p = lm ? readPose(lm, aspect, mirrored()) : null;
+    const tips = p ? findTips(p, aspect) : null;
     stats.ms = performance.now() - t0;
     stats.frames.push(t0);
-    const lm = result?.landmarks?.[0];
-    handlePose(lm ? readPose(lm, video.videoWidth / video.videoHeight, settings.facing === 'user') : null, t0 / 1000);
+    handlePose(p, t0 / 1000, tips, aspect);
   }
   draw();
   schedule();
 }
 const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFrameCallback(onFrame) : requestAnimationFrame(onFrame));
 
-function handlePose(p, t) {
-  pose = p; poseTime = t;
+// ---------- Tracking + hits ----------
+
+let pose = null, poseTime = 0, tips = null, lastTipT = -Infinity, handKind = 'hand';
+let body = null, smoothScale = null;
+let handSlots = new Slots(2), footSlots = new Slots(2);
+let strokes = {};
+let footRest = [[], []], pedalOpen = false;
+const recentPoses = [], flashes = {}, marks = [], hitLog = [];
+
+function resetTracking() {
+  handSlots = new Slots(2); footSlots = new Slots(2); strokes = {}; footRest = [[], []];
+}
+
+function stroke(key, gen) {
+  const s = strokes[key];
+  if (s && s.gen === gen) return s.tr;
+  return (strokes[key] = { gen, tr: new StrokeTracker() }).tr;
+}
+
+/** Zones as drawn and played right now (moved with the player when "follow me" is on). */
+function liveZones() {
+  return settings.follow && body ? kit.zones.map(z => toLive(z, kit.anchor, body)) : kit.zones;
+}
+
+function updateBody(p) {
+  if (!p.hip || !p.scale || editing) return; // frozen while you're at the phone editing
+  if (!body) { body = { hip: { ...p.hip }, scale: p.scale }; return; }
+  const a = 0.05;
+  body.hip.x += a * (p.hip.x - body.hip.x);
+  body.hip.y += a * (p.hip.y - body.hip.y);
+  body.scale += a * (p.scale - body.scale);
+}
+
+/** The foot nearest the hi-hat pedal opens the hi-hat when lifted off its resting height. */
+function updatePedal(feet, t, scale, live) {
+  const pedal = live.find(z => z.id === 'hhpedal');
+  let best = -1, bestD = Infinity;
+  feet.forEach((f, i) => {
+    const hist = footRest[i];
+    if (f) { hist.push([t, f.y]); }
+    while (hist.length && t - hist[0][0] > 8) hist.shift(); // the floor: feet come back to it often
+    if (f && pedal) {
+      const d = Math.abs(f.x - (pedal.x + pedal.w / 2));
+      if (d < bestD) { bestD = d; best = i; }
+    }
+  });
+  if (best < 0) { pedalOpen = false; return; }
+  const rest = Math.max(...footRest[best].map(h => h[1]));
+  pedalOpen = (rest - feet[best].y) / scale > 0.08;
+}
+
+function handlePose(p, t, foundTips, aspect) {
+  pose = p; poseTime = t; tips = foundTips;
   if (!p) return;
+  updateBody(p);
   if (p.hip && p.scale) {
     recentPoses.push({ t, hip: p.hip, scale: p.scale });
     while (recentPoses.length && t - recentPoses[0].t > 0.6) recentPoses.shift();
   }
-  for (const h of detectHits(p, t)) {
-    play(h.id, h.velocity);
-    marks.push({ ...h, t: performance.now() });
+  const raw = p.scale ?? smoothScale ?? 0.3;
+  smoothScale = smoothScale == null ? raw : 0.9 * smoothScale + 0.1 * raw;
+  const scale = smoothScale;
+
+  // Where are the stick tips? Tape if we can see it, otherwise estimate from the arms.
+  let cands = p.arms.map(a => a.tip), kind = 'hand';
+  if (settings.sticks && settings.stickColor) {
+    if (foundTips?.length) { cands = foundTips; kind = 'stick'; lastTipT = t; }
+    else if (t - lastTipT < 0.4) { cands = []; kind = 'stick'; } // brief loss (motion blur): wait
   }
+  if (kind !== handKind) { handKind = kind; handSlots = new Slots(2); }
+
+  const hands = handSlots.assign(cands, t, aspect, scale, 0.9);
+  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6);
+  const live = liveZones();
+  updatePedal(feet, t, scale, live);
+
+  const s = settings.sensitivity;
+  const hits = [];
+  hands.forEach((pt, i) => {
+    if (!pt) return;
+    const st = stroke('h' + i, handSlots.gen[i]).update(pt, t, aspect, scale, tuned(kind, s));
+    const z = st && zoneAt(live, st.point, false);
+    if (z) hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
+  });
+  feet.forEach((pt, i) => {
+    if (!pt) return;
+    const st = stroke('f' + i, footSlots.gen[i]).update(pt, t, aspect, scale, tuned('foot', s));
+    const z = st && zoneAt(live, st.point, true);
+    if (z) hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
+  });
+  for (const h of hits) hit(h.id, h.sound, h.velocity, h.point);
 }
-const marks = [];
+
+function hit(zoneId, sound, velocity, point) {
+  const now = performance.now();
+  playSound(sound, velocity);
+  flashes[zoneId] = { t: now, v: velocity };
+  if (point) marks.push({ point, t: now });
+  hitLog.push({ id: zoneId, sound, velocity, t: now });
+  if (hitLog.length > 300) hitLog.shift();
+}
 
 // ---------- Drawing ----------
 
@@ -338,9 +263,12 @@ function fitView() {
   view = { w: vw * s, h: vh * s, x: (innerWidth - vw * s) / 2, y: (innerHeight - vh * s) / 2 };
 }
 
-function roundRect(x, y, w, h, r) {
-  g2.beginPath();
-  g2.roundRect ? g2.roundRect(x, y, w, h, r) : g2.rect(x, y, w, h);
+function label(text, x, y, size = 14) {
+  g2.font = `700 ${size}px Archivo, system-ui, sans-serif`;
+  g2.textAlign = 'center'; g2.textBaseline = 'middle';
+  g2.lineWidth = 4; g2.strokeStyle = 'rgba(0,0,0,.7)';
+  g2.strokeText(text, x, y);
+  g2.fillStyle = '#fff'; g2.fillText(text, x, y);
 }
 
 function draw() {
@@ -352,20 +280,19 @@ function draw() {
 
   if (video.readyState >= 2) {
     g2.save();
-    if (settings.facing === 'user') { g2.translate(view.x + view.w, view.y); g2.scale(-1, 1); g2.drawImage(video, 0, 0, view.w, view.h); }
+    if (mirrored()) { g2.translate(view.x + view.w, view.y); g2.scale(-1, 1); g2.drawImage(video, 0, 0, view.w, view.h); }
     else g2.drawImage(video, view.x, view.y, view.w, view.h);
     g2.restore();
     g2.fillStyle = 'rgba(0,0,0,.28)';
     g2.fillRect(view.x, view.y, view.w, view.h);
   }
 
-  // Zones
-  for (const z of zones) {
+  for (const z of liveZones()) {
     const p = PIECE[z.id], f = flashes[z.id];
     const k = f ? Math.max(0, 1 - (now - f.t) / 300) : 0;
-    const x = toX(z.x), y = toY(z.y), w = z.w * view.w, h = z.h * view.h;
-    const grow = k * 0.06;
-    roundRect(x - w * grow / 2, y - h * grow / 2, w * (1 + grow), h * (1 + grow), 12);
+    const x = toX(z.x), y = toY(z.y), w = z.w * view.w, h = z.h * view.h, grow = k * 0.06;
+    g2.beginPath();
+    g2.roundRect(x - w * grow / 2, y - h * grow / 2, w * (1 + grow), h * (1 + grow), 12);
     g2.globalAlpha = 0.16 + 0.6 * k * (0.5 + 0.5 * (f?.v ?? 1));
     g2.fillStyle = p.color; g2.fill();
     g2.globalAlpha = 1;
@@ -373,11 +300,7 @@ function draw() {
     g2.setLineDash(editing ? [8, 5] : []);
     g2.strokeStyle = p.color; g2.stroke();
     g2.setLineDash([]);
-    g2.font = '700 14px Archivo, system-ui, sans-serif';
-    g2.textAlign = 'center'; g2.textBaseline = 'middle';
-    g2.lineWidth = 4; g2.strokeStyle = 'rgba(0,0,0,.7)';
-    g2.strokeText(p.name, x + w / 2, y + h / 2);
-    g2.fillStyle = '#fff'; g2.fillText(p.name, x + w / 2, y + h / 2);
+    label(z.id === 'hihat' && pedalOpen ? 'Hi-hat (open)' : p.name, x + w / 2, y + h / 2, w < 70 ? 12 : 14);
     if (editing) {
       g2.beginPath(); g2.arc(x + w, y + h, 11, 0, Math.PI * 2);
       g2.fillStyle = '#fff'; g2.fill();
@@ -385,31 +308,40 @@ function draw() {
     }
   }
 
-  // Skeleton and sticks
-  if (pose && performance.now() / 1000 - poseTime < 0.3) {
-    if (settings.skeleton) {
-      g2.strokeStyle = 'rgba(255,255,255,.55)'; g2.lineWidth = 3; g2.beginPath();
-      for (const [a, b] of BONES) {
-        const A = pose.P[a], B = pose.P[b];
-        if (A?.v > 0.3 && B?.v > 0.3) { g2.moveTo(toX(A.x), toY(A.y)); g2.lineTo(toX(B.x), toY(B.y)); }
-      }
-      g2.stroke();
+  const fresh = pose && now / 1000 - poseTime < 0.3;
+  if (fresh && settings.skeleton) {
+    g2.strokeStyle = 'rgba(255,255,255,.55)'; g2.lineWidth = 3; g2.beginPath();
+    for (const [a, b] of BONES) {
+      const A = pose.P[a], B = pose.P[b];
+      if (A?.v > 0.3 && B?.v > 0.3) { g2.moveTo(toX(A.x), toY(A.y)); g2.lineTo(toX(B.x), toY(B.y)); }
     }
-    for (const limb of LIMBS) {
-      const s = pose.strikes[limb.id];
-      if (!s) continue;
-      const w = pose.wrists[limb.id];
-      if (w) { // virtual stick
+    g2.stroke();
+    if (tips) for (const b of tips) { // what the tape tracker sees
+      g2.beginPath(); g2.arc(toX(b.x), toY(b.y), 14, 0, Math.PI * 2);
+      g2.strokeStyle = '#fff'; g2.lineWidth = 2; g2.setLineDash([4, 4]); g2.stroke(); g2.setLineDash([]);
+    }
+  }
+  if (fresh) {
+    // Sticks: from each wrist to the tracked tip nearest it.
+    const aspect = aspectNow(), sc = smoothScale ?? 0.3;
+    handSlots.s.forEach((s, i) => {
+      if (!s || now / 1000 - s.t > 0.2) return;
+      const w = pose.arms.map(a => a.wrist).sort((a, b) => dist(a, s, aspect, sc) - dist(b, s, aspect, sc))[0];
+      if (w && dist(w, s, aspect, sc) < 1.3) {
         g2.strokeStyle = '#e9c891'; g2.lineWidth = 5; g2.lineCap = 'round';
         g2.beginPath(); g2.moveTo(toX(w.x), toY(w.y)); g2.lineTo(toX(s.x), toY(s.y)); g2.stroke();
       }
-      g2.beginPath(); g2.arc(toX(s.x), toY(s.y), limb.foot ? 7 : 9, 0, Math.PI * 2);
-      g2.fillStyle = limb.color; g2.fill();
+      g2.beginPath(); g2.arc(toX(s.x), toY(s.y), 9, 0, Math.PI * 2);
+      g2.fillStyle = i ? '#3bc9db' : '#f783ac'; g2.fill();
       g2.strokeStyle = 'rgba(0,0,0,.6)'; g2.lineWidth = 2; g2.stroke();
-    }
+    });
+    footSlots.s.forEach(s => {
+      if (!s || now / 1000 - s.t > 0.2) return;
+      g2.beginPath(); g2.arc(toX(s.x), toY(s.y), 7, 0, Math.PI * 2);
+      g2.fillStyle = '#fff'; g2.fill();
+    });
   }
 
-  // Hit markers
   while (marks.length && now - marks[0].t > 400) marks.shift();
   for (const m of marks) {
     const k = 1 - (now - m.t) / 400;
@@ -417,16 +349,8 @@ function draw() {
     g2.strokeStyle = `rgba(255,255,255,${k})`; g2.lineWidth = 3; g2.stroke();
   }
 
-  // Fit countdown
-  if (countdownEnd) {
-    const left = Math.ceil((countdownEnd - now) / 1000);
-    g2.font = '800 120px Archivo, system-ui, sans-serif';
-    g2.textAlign = 'center'; g2.textBaseline = 'middle';
-    g2.lineWidth = 8; g2.strokeStyle = 'rgba(0,0,0,.6)';
-    g2.strokeText(String(left), innerWidth / 2, innerHeight / 2);
-    g2.fillStyle = '#ff5a1f'; g2.fillText(String(left), innerWidth / 2, innerHeight / 2);
-  }
-
+  if (countdownEnd) label(String(Math.max(1, Math.ceil((countdownEnd - now) / 1000))), innerWidth / 2, innerHeight / 2, 120);
+  if (sampling) label('Tap a taped stick tip', innerWidth / 2, view.y + 40, 22);
   updateHud(now);
 }
 
@@ -440,11 +364,16 @@ function updateHud(now) {
   const seen = pose && now / 1000 - poseTime < 0.3;
   $('track').textContent = seen ? 'Tracking you' : 'Looking for you…';
   $('track').className = seen ? 'ok' : 'no';
+  const tape = $('tape');
+  tape.hidden = !(settings.sticks && settings.stickColor);
+  const tapeSeen = now / 1000 - lastTipT < 0.5;
+  tape.textContent = tapeSeen ? 'Tape tips found' : 'Tape tips not found';
+  tape.className = tapeSeen ? 'ok' : 'no';
 }
 
 // ---------- UI ----------
 
-let editing = false, drag = null, countdownEnd = 0, toastTimer = 0;
+let editing = false, drag = null, countdownEnd = 0, toastTimer = 0, sampling = false;
 
 function toast(msg, ms = 2600) {
   const el = $('toast');
@@ -471,7 +400,7 @@ $('go').addEventListener('click', async () => {
     try { await navigator.wakeLock?.request('screen'); } catch {}
     running = true;
     schedule();
-    toast('Tap the gear, then “Fit kit to me”', 4000);
+    toast(settings.follow ? 'Sit down and play. The kit follows you.' : 'Tap the gear, then “Fit kit to me”', 4000);
   } catch (e) {
     console.error(e);
     const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
@@ -480,11 +409,10 @@ $('go').addEventListener('click', async () => {
   }
 });
 
-// Re-acquire the wake lock when coming back to the tab.
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'visible' && running) {
     try { await navigator.wakeLock?.request('screen'); } catch {}
-    ctx?.resume();
+    resumeAudio();
   }
 });
 
@@ -496,84 +424,146 @@ bSkel.addEventListener('click', () => {
 });
 
 $('bFlip').addEventListener('click', async () => {
-  settings.facing = settings.facing === 'user' ? 'environment' : 'user';
+  settings.facing = mirrored() ? 'environment' : 'user';
   saveSettings();
-  try { await startCamera(); } catch (e) { toast('Could not switch camera'); }
+  try { await startCamera(); } catch { toast('Could not switch camera'); }
 });
 
 bSetup.addEventListener('click', () => {
   editing = !editing;
+  sampling = false;
   bSetup.setAttribute('aria-pressed', String(editing));
   $('panel').hidden = !editing;
 });
 
-$('bFit').addEventListener('click', () => {
-  countdownEnd = performance.now() + 5000;
-  $('panel').hidden = true;
-  setTimeout(fitKit, 5000);
-});
+$('bMove').addEventListener('click', () => $('panel').classList.toggle('top'));
 
-function fitKit() {
-  countdownEnd = 0;
-  $('panel').hidden = !editing;
-  if (!recentPoses.length) { toast('I couldn’t see you. Make sure your head to knees are in the picture and try again.', 4000); return; }
-  const n = recentPoses.length;
-  const hip = { x: recentPoses.reduce((a, p) => a + p.hip.x, 0) / n, y: recentPoses.reduce((a, p) => a + p.hip.y, 0) / n };
-  const scale = recentPoses.reduce((a, p) => a + p.scale, 0) / n;
-  zones = layoutKit(hip, scale, view.w / view.h);
-  saveZones();
-  toast('Kit fitted to you. Drag zones to fine-tune.');
+// Laying out the kit
+function layoutAround(anchor) {
+  kit = { anchor: { hip: { ...anchor.hip }, scale: anchor.scale }, zones: layoutKit(anchor.hip, anchor.scale, aspectNow(), settings.lefty) };
+  saveKit();
 }
 
-$('bMove').addEventListener('click', () => $('panel').classList.toggle('top'));
-$('bReset').addEventListener('click', () => { zones = defaultKit(); saveZones(); toast('Kit reset'); });
+function showFitLabel() { $('bFit').textContent = settings.follow ? 'Reset layout' : 'Fit kit to me (5 s)'; }
+showFitLabel();
 
-const sens = $('sens'), stick = $('stick'), model = $('model');
-sens.value = settings.sensitivity; stick.value = settings.stick; model.value = settings.model;
-const showVals = () => { $('sensV').textContent = (+settings.sensitivity).toFixed(2) + '×'; $('stickV').textContent = (+settings.stick).toFixed(2); };
+$('bFit').addEventListener('click', () => {
+  if (settings.follow) { // the kit already sits on you: just restore the standard layout
+    layoutAround(body ?? DEFAULT_ANCHOR);
+    toast('Standard layout restored');
+    return;
+  }
+  countdownEnd = performance.now() + 5000;
+  $('panel').hidden = true;
+  setTimeout(() => {
+    countdownEnd = 0;
+    $('panel').hidden = !editing;
+    if (!recentPoses.length) { toast('I couldn’t see you. Make sure your head to feet are in the picture and try again.', 4000); return; }
+    const n = recentPoses.length;
+    layoutAround({
+      hip: { x: recentPoses.reduce((a, p) => a + p.hip.x, 0) / n, y: recentPoses.reduce((a, p) => a + p.hip.y, 0) / n },
+      scale: recentPoses.reduce((a, p) => a + p.scale, 0) / n,
+    });
+    toast('Kit fitted to you. Drag zones to fine-tune.');
+  }, 5000);
+});
+
+const follow = $('follow'), lefty = $('lefty');
+follow.checked = settings.follow; lefty.value = settings.lefty ? 'left' : 'right';
+follow.addEventListener('change', () => {
+  // Keep the kit where it is on screen when switching.
+  if (body) {
+    if (!follow.checked) kit.zones = liveZones(); // freeze where it is now
+    kit.anchor = { hip: { ...body.hip }, scale: body.scale }; // zones are now relative to this body
+  }
+  settings.follow = follow.checked; saveSettings(); saveKit(); showFitLabel();
+});
+lefty.addEventListener('change', () => {
+  settings.lefty = lefty.value === 'left'; saveSettings();
+  layoutAround(settings.follow ? kit.anchor : (body ?? kit.anchor));
+  toast(settings.lefty ? 'Left-handed kit' : 'Right-handed kit');
+});
+
+// Sliders
+const sens = $('sens'), stick = $('stick'), model = $('model'), tol = $('tol'), tipMode = $('tipMode');
+sens.value = settings.sensitivity; stick.value = settings.stick; model.value = settings.model; tol.value = settings.tol;
+tipMode.value = settings.sticks ? 'tape' : 'hands';
+const showVals = () => {
+  $('sensV').textContent = (+settings.sensitivity).toFixed(2) + '×';
+  $('stickV').textContent = (+settings.stick).toFixed(2);
+  $('tolV').textContent = (+settings.tol).toFixed(1);
+  const c = settings.stickColor;
+  $('swatch').style.background = c ? `rgb(${c.rgb.join(',')})` : 'transparent';
+  $('tapeOpts').hidden = !settings.sticks;
+  $('stickRow').hidden = settings.sticks;
+};
 showVals();
 sens.addEventListener('input', () => { settings.sensitivity = +sens.value; showVals(); saveSettings(); });
 stick.addEventListener('input', () => { settings.stick = +stick.value; showVals(); saveSettings(); });
+tol.addEventListener('input', () => { settings.tol = +tol.value; showVals(); saveSettings(); });
+tipMode.addEventListener('change', () => {
+  settings.sticks = tipMode.value === 'tape'; saveSettings(); showVals();
+  if (settings.sticks && !settings.stickColor) startSampling();
+});
 model.addEventListener('change', async () => {
   settings.model = model.value; saveSettings();
   toast('Loading model…', 10000);
-  try { await loadModel(); toast('Model loaded'); } catch (e) { toast('Could not load that model'); }
+  try { await loadModel(); toast('Model loaded'); } catch { toast('Could not load that model'); }
 });
 
-// Zone editing (setup open) or tap-to-hear (setup closed).
+function startSampling() {
+  sampling = true;
+  toast('Hold a taped stick tip still in view, then tap it on the screen', 5000);
+}
+$('bSample').addEventListener('click', startSampling);
+
+function sampleAt(p) {
+  sampling = false;
+  const nx = (p.x - view.x) / view.w, ny = (p.y - view.y) / view.h;
+  if (nx < 0 || nx > 1 || ny < 0 || ny > 1) { toast('Tap inside the camera picture'); return; }
+  const c = finder.sample(video, mirrored() ? 1 - nx : nx, ny);
+  settings.stickColor = c; settings.sticks = true; tipMode.value = 'tape';
+  saveSettings(); showVals();
+  const skinLike = c.s < 0.2 ? c.v < 0.75 : (c.h < 45 && c.s < 0.6) || c.s < 0.3;
+  toast(skinLike ? 'Colour saved, but it looks close to skin, wood or the background. Bright neon tape works best.'
+    : 'Tape colour saved. The dashed circles show the tips it finds.', 4500);
+}
+
+// Pointer: tape sampling, zone editing (setup open) or tap-to-hear (setup closed).
 const css = e => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+const inside = (p, z) => p.x >= toX(z.x) && p.x <= toX(z.x + z.w) && p.y >= toY(z.y) && p.y <= toY(z.y + z.h);
 
 canvas.addEventListener('pointerdown', e => {
   if (!running) return;
   const p = css(e);
-  const list = [...zones].reverse(); // topmost first
+  if (sampling) { sampleAt(p); return; }
+  const list = liveZones().map((z, i) => ({ z, i })).reverse(); // topmost first
   if (editing) {
-    for (const z of list) {
-      if (Math.hypot(p.x - toX(z.x + z.w), p.y - toY(z.y + z.h)) < 26) { drag = { z, mode: 'size', start: { ...z }, p0: p }; break; }
-    }
-    if (!drag) for (const z of list) {
-      if (p.x >= toX(z.x) && p.x <= toX(z.x + z.w) && p.y >= toY(z.y) && p.y <= toY(z.y + z.h)) { drag = { z, mode: 'move', start: { ...z }, p0: p }; break; }
-    }
-    if (drag) canvas.setPointerCapture(e.pointerId);
+    let found = list.find(({ z }) => Math.hypot(p.x - toX(z.x + z.w), p.y - toY(z.y + z.h)) < 26);
+    let mode = 'size';
+    if (!found) { found = list.find(({ z }) => inside(p, z)); mode = 'move'; }
+    if (found) { drag = { i: found.i, mode, start: { ...found.z }, p0: p }; canvas.setPointerCapture(e.pointerId); }
   } else {
-    const z = list.find(z => p.x >= toX(z.x) && p.x <= toX(z.x + z.w) && p.y >= toY(z.y) && p.y <= toY(z.y + z.h));
-    if (z) play(z.id, 0.8);
+    const f = list.find(({ z }) => inside(p, z));
+    if (f) hit(f.z.id, f.z.id === 'hhpedal' ? 'chick' : f.z.id, 0.8, null);
   }
 });
 
 canvas.addEventListener('pointermove', e => {
   if (!drag) return;
   const p = css(e), dx = (p.x - drag.p0.x) / view.w, dy = (p.y - drag.p0.y) / view.h, s = drag.start;
-  const next = drag.mode === 'move' ? { ...s, x: s.x + dx, y: s.y + dy } : { ...s, w: s.w + dx, h: s.h + dy };
-  Object.assign(drag.z, clampRect(next));
+  const live = clampRect(drag.mode === 'move' ? { ...s, x: s.x + dx, y: s.y + dy } : { ...s, w: s.w + dx, h: s.h + dy });
+  kit.zones[drag.i] = settings.follow && body ? fromLive(live, kit.anchor, body) : live;
 });
 
-const endDrag = () => { if (drag) { drag = null; saveZones(); } };
+const endDrag = () => { if (drag) { drag = null; saveKit(); } };
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
 
-// Small hook for automated tests and debugging in the console.
+// Small hook for automated tests and console debugging.
 window.airdrums = {
-  feed(landmarks, tSec, aspect = 16 / 9) { handlePose(readPose(landmarks, aspect, false), tSec); },
-  hits: hitLog, settings, get zones() { return zones; },
+  feed(landmarks, tSec, aspect = 16 / 9, tipsFound = null) { handlePose(readPose(landmarks, aspect, false), tSec, tipsFound, aspect); },
+  hits: hitLog, settings,
+  get zones() { return liveZones(); },
+  get pedalOpen() { return pedalOpen; },
 };
