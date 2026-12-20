@@ -22,10 +22,16 @@ const store = {
 };
 
 const settings = Object.assign({
-  sensitivity: 1, stick: 0.6, model: 'lite', facing: 'user', skeleton: true,
+  sensitivity: 1, stick: 0.25, model: 'auto', facing: 'user', skeleton: true,
   follow: true, lefty: false, sticks: false, stickColor: null, tol: 1, debug: false,
 }, store.get('airdrums.settings.v1', {}));
 const saveSettings = () => store.set('airdrums.settings.v1', settings);
+if ((settings.rev ?? 0) < 3) { // new defaults: shorter stick guess, automatic tracking model
+  Object.assign(settings, { stick: 0.25, model: 'auto', rev: 3 });
+  saveSettings();
+}
+// 'auto' starts with the accurate model and drops to the fast one if the phone can't keep up.
+let activeModel = settings.model === 'auto' ? 'full' : settings.model, modelLoadedAt = 0, switching = false;
 
 let kit = store.get('airdrums.kit.v3', null);
 if (!kit || !Array.isArray(kit.zones) || !kit.zones.every(z => PIECE[z.id]) || kit.zones.length !== Object.keys(PIECE).length) {
@@ -40,22 +46,23 @@ const saveKit = () => store.set('airdrums.kit.v3', kit);
 const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [15, 19], [16, 20], [11, 23], [12, 24], [23, 24],
   [23, 25], [25, 27], [24, 26], [26, 28], [27, 29], [29, 31], [27, 31], [28, 30], [30, 32], [28, 32]];
 
-/** Stick tip estimate from the arm: forearm direction bent by the hand's angle (wrist snap). */
+/**
+ * Where the stick strikes, without tape: just past the knuckles, in the direction the
+ * hand points. (Extending the forearm throws the point far off when the forearm lies
+ * flat, as in a crossed-arm hi-hat groove.) Falls back to the forearm direction when
+ * the hand points aren't visible.
+ */
 function estimateTip(w, e, i, k, aspect) {
-  if (!e) return { x: w.x, y: w.y };
-  let dx = (w.x - e.x) * aspect, dy = w.y - e.y;
-  const fl = Math.hypot(dx, dy) || 1e-6;
-  let ux = dx / fl, uy = dy / fl;
   const knuckles = i && k ? { x: (i.x + k.x) / 2, y: (i.y + k.y) / 2 } : i || k;
-  if (knuckles) {
-    const hx = (knuckles.x - w.x) * aspect, hy = knuckles.y - w.y, hl = Math.hypot(hx, hy);
-    if (hl > 1e-4) {
-      ux = 0.4 * ux + 0.6 * hx / hl; uy = 0.4 * uy + 0.6 * hy / hl;
-      const n = Math.hypot(ux, uy) || 1; ux /= n; uy /= n;
-    }
-  }
+  const base = knuckles || w;
+  const fl = e ? Math.hypot((w.x - e.x) * aspect, w.y - e.y) : 0;
+  let dx = 0, dy = 0;
+  if (knuckles) { dx = (knuckles.x - w.x) * aspect; dy = knuckles.y - w.y; }
+  else if (e) { dx = (w.x - e.x) * aspect; dy = w.y - e.y; }
+  const n = Math.hypot(dx, dy);
+  if (!n || !fl) return { x: base.x, y: base.y };
   const len = fl * settings.stick;
-  return { x: w.x + ux * len / aspect, y: w.y + uy * len };
+  return { x: base.x + dx / n * len / aspect, y: base.y + dy / n * len };
 }
 
 function readPose(lm, aspect, mirror) {
@@ -66,8 +73,10 @@ function readPose(lm, aspect, mirror) {
   const hip = mid(ok(23), ok(24));
   const scale = sh && hip ? Math.max(Math.hypot((sh.x - hip.x) * aspect, sh.y - hip.y), 0.05) : null;
   const arms = [[15, 13, 19, 17], [16, 14, 20, 18]].map(([w, e, i, k]) => {
-    const W = ok(w, 0.15); // fast strokes blur the wrist and lower its visibility score
-    return W ? { wrist: W, tip: estimateTip(W, ok(e, 0.15), ok(i), ok(k), aspect) } : null;
+    // Middle ground: fast strokes blur the wrist and lower its score, but very low
+    // scores are the model guessing, which pulls the point off the hand.
+    const W = ok(w, 0.25), E = ok(e, 0.25);
+    return W ? { wrist: W, elbow: E, tip: estimateTip(W, E, ok(i), ok(k), aspect) } : null;
   }).filter(Boolean);
   // Middle of heel and toe moves for both heel-up and heel-down kicking.
   const feet = [[29, 31, 27], [30, 32, 28]].map(([h, t, a]) => mid(ok(h), ok(t)) ?? ok(a)).filter(Boolean);
@@ -110,26 +119,27 @@ function startWorker() {
       else if (data.type === 'pose') { workerBusy = false; stats.ms = data.ms; onPose(data.landmarks, data.ts); }
     };
     worker.onerror = e => { clearTimeout(timer); reject(new Error(e.message || 'worker error')); };
-    worker.postMessage({ type: 'init', model: MODEL_URL[settings.model], wasm: WASM_PATH });
+    worker.postMessage({ type: 'init', model: MODEL_URL[activeModel], wasm: WASM_PATH });
   });
 }
 
 async function loadModel() {
   if (window.Worker && window.createImageBitmap) {
-    try { await startWorker(); landmarker?.close(); landmarker = null; return; }
+    try { await startWorker(); landmarker?.close(); landmarker = null; modelLoadedAt = performance.now(); return; }
     catch (e) { console.warn('Background tracking unavailable, using the page instead:', e); worker?.terminate(); worker = null; }
   }
   const files = await FilesetResolver.forVisionTasks(WASM_PATH);
   landmarker?.close();
   landmarker = null;
   const make = d => PoseLandmarker.createFromOptions(files, {
-    baseOptions: { modelAssetPath: MODEL_URL[settings.model], delegate: d },
+    baseOptions: { modelAssetPath: MODEL_URL[activeModel], delegate: d },
     runningMode: 'VIDEO', numPoses: 1,
     minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
   });
   try { landmarker = await make('GPU'); delegate = 'GPU'; }
   catch (e) { console.warn('GPU failed, using CPU', e); landmarker = await make('CPU'); delegate = 'CPU'; }
   where = 'page';
+  modelLoadedAt = performance.now();
 }
 
 const aspectNow = () => (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9);
@@ -141,10 +151,21 @@ function findTips(p, aspect) {
   const r = 1.1 * p.scale, mx = x => (mirrored() ? 1 - x : x);
   const xs = p.arms.map(a => mx(a.wrist.x)), ys = p.arms.map(a => a.wrist.y);
   const roi = { x0: Math.min(...xs) - r / aspect, x1: Math.max(...xs) + r / aspect, y0: Math.min(...ys) - r, y1: Math.max(...ys) + r };
-  return finder.find(video, roi, settings.stickColor, settings.tol)
-    .map(b => ({ x: mx(b.x), y: b.y, area: b.area }))
-    .filter(b => p.arms.some(a => dist(a.wrist, b, aspect, p.scale) < 1.1))
-    .slice(0, 3);
+  const blobs = finder.find(video, roi, settings.stickColor, settings.tol).map(b => ({ x: mx(b.x), y: b.y, area: b.area }));
+  // Each arm takes at most one tip: the biggest blob within stick reach of its own hand.
+  // Anything else of that colour in the room is ignored.
+  const out = [], used = new Set();
+  for (const arm of p.arms) {
+    let best = null;
+    for (const b of blobs) {
+      if (used.has(b) || dist(arm.wrist, b, aspect, p.scale) > 1.0) continue;
+      const other = p.arms.find(o => o !== arm);
+      if (other && dist(other.wrist, b, aspect, p.scale) < dist(arm.wrist, b, aspect, p.scale) * 0.7) continue; // clearly the other hand's
+      if (!best || b.area > best.area) best = b;
+    }
+    if (best) { used.add(best); out.push({ x: best.x, y: best.y, area: best.area, a: arm.elbow ?? arm.wrist }); }
+  }
+  return out;
 }
 
 let lastVideoTime = -1;
@@ -246,7 +267,7 @@ function onPose(lm, ts, aspect = aspectNow()) {
   smoothScale = smoothScale == null ? raw : 0.9 * smoothScale + 0.1 * raw;
   feetFromPose(p, t, aspect);
   // Without visible tape, the stick tips are guessed from the arms.
-  if (!tapeSeen(t)) handsUpdate(p.arms.map(a => a.tip), 'hand', t, aspect);
+  if (!tapeSeen(t)) handsUpdate(p.arms.map(a => ({ ...a.tip, a: a.elbow ?? a.wrist })), 'hand', t, aspect);
 }
 
 /** Looks for taped tips near the last known hands, on every camera frame. */
@@ -423,6 +444,11 @@ function updateHud(now) {
   hudAt = now;
   for (const a of [stats.cam, stats.pose]) while (a.length && now - a[0] > 1000) a.shift();
   $('fps').textContent = `Camera ${stats.cam.length} fps · body ${stats.pose.length} fps`;
+  if (settings.model === 'auto' && activeModel === 'full' && !switching && modelLoadedAt && now - modelLoadedAt > 5000 && stats.pose.length < 22) {
+    switching = true; activeModel = 'lite';
+    toast('Switching to fast tracking to keep up', 3000);
+    loadModel().catch(e => console.warn(e)).finally(() => { switching = false; });
+  }
   const ms = $('missStats');
   ms.hidden = !settings.debug;
   if (settings.debug) {
@@ -432,7 +458,7 @@ function updateHud(now) {
     const top = Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([r, n]) => `${r} ${n}`).join(', ');
     ms.textContent = `Last 10 s: ${played} played, ${misses.length} missed${top ? ' (' + top + ')' : ''}`;
   }
-  $('ms').textContent = `${stats.ms.toFixed(0)} ms · ${delegate || '…'} ${where === 'background' ? 'in background' : 'on page'} · ${video.videoWidth}×${video.videoHeight}`;
+  $('ms').textContent = `${activeModel === 'full' ? 'Accurate' : 'Fast'} model · ${stats.ms.toFixed(0)} ms · ${delegate || '…'} ${where === 'background' ? 'in background' : 'on page'} · ${video.videoWidth}×${video.videoHeight}`;
   const seen = pose && now / 1000 - poseTime < 0.3;
   $('track').textContent = seen ? 'Tracking you' : 'Looking for you…';
   $('track').className = seen ? 'ok' : 'no';
@@ -584,6 +610,7 @@ tipMode.addEventListener('change', () => {
 });
 model.addEventListener('change', async () => {
   settings.model = model.value; saveSettings();
+  activeModel = settings.model === 'auto' ? 'full' : settings.model;
   toast('Loading model…', 10000);
   try { await loadModel(); toast('Model loaded'); } catch { toast('Could not load that model'); }
 });

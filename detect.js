@@ -21,12 +21,16 @@ export class Slots {
    */
   assign(cands, t, aspect, scale, gate = 0.8) {
     const preds = this.s.map(s => (s && t - s.t < 0.3 ? { x: s.x + s.vx * (t - s.t), y: s.y + s.vy * (t - s.t) } : null));
-    const gates = this.s.map(s => gate + (s ? 12 * Math.max(0, t - s.t) : 0));
+    const gates = this.s.map(s => gate + (s ? 10 * Math.max(0, t - s.t) : 0));
     const cost = (slot, c) => {
       if (c < 0) return gates[slot]; // slot gets nothing this frame
       if (!preds[slot]) return gate * 0.6; // free slot takes a new point
       const d = dist(preds[slot], cands[c], aspect, scale);
-      return d <= gates[slot] ? d : Infinity;
+      if (d > gates[slot]) return Infinity;
+      // Candidates can carry an anchor (the elbow of their arm). Elbows move little and
+      // don't cross over, so they keep each track on its own arm when the hands cross.
+      const s = this.s[slot], a = cands[c].a;
+      return s.a && a ? d + 2 * dist(s.a, a, aspect, scale) : d;
     };
     // Try every way of handing out candidates (n is 2, candidates are few).
     let best = null, bestCost = Infinity;
@@ -52,11 +56,11 @@ export class Slots {
       }
       const p = cands[c];
       if (!preds[i]) { // new track
-        this.s[i] = { x: p.x, y: p.y, vx: 0, vy: 0, t };
+        this.s[i] = { x: p.x, y: p.y, vx: 0, vy: 0, t, a: p.a };
         this.gen[i]++;
       } else {
         const dt = Math.max(t - s.t, 1e-3);
-        this.s[i] = { x: p.x, y: p.y, t,
+        this.s[i] = { x: p.x, y: p.y, t, a: p.a ?? s.a,
           vx: 0.5 * s.vx + 0.5 * (p.x - s.x) / dt,
           vy: 0.5 * s.vy + 0.5 * (p.y - s.y) / dt };
       }
