@@ -25,6 +25,18 @@ For full screen, tap Share → **Add to Home Screen** and open it from there.
   For real stick tracking, wrap **bright neon tape** (green, pink or orange) around the last few cm of each stick,
   choose **Track coloured tape** in setup and tap a tip on the screen to teach it the colour.
 
+- **Rock kit look and sound:** a drawn kit (wine-red shells, chrome, bronze cymbals, bass drum with pedals) that you
+  aim at: a note plays only when a stick lands on that piece. Sounds are real recorded samples with five loudness
+  layers each, with rock EQ and compression, a stereo spread and a little room reverb.
+- **Fewer unwanted notes:** jitter smoothing (One Euro filter); a hit must come down onto the piece from above, stop
+  sharply (lowering your hands to rest eases to a stop and is ignored), and the stick must lift again before its next
+  hit. Kicks and pedal hits only count when the foot lands back near the floor.
+
+### Drum samples
+`sounds/` holds the "The Black Pearl" drum kit by Glen MacArthur (Pearl drums, Sabian and Paiste cymbals), taken from
+the Hydrogen drum kit collection and licensed under the GNU GPL version 2 (`sounds/LICENSE-GPL-2.txt`). The files were
+processed (EQ, compression, level matching) and converted to MP3.
+
 ### How it works
 | File | What it does |
 |---|---|
@@ -32,7 +44,8 @@ For full screen, tap Share → **Add to Home Screen** and open it from there.
 | `detect.js` | `Slots` follows two sticks (and two feet) by predicted position, ignoring the pose model's left/right labels, which swap when arms cross. `StrokeTracker` finds hits: a fast downward stroke that brakes or bounces back, travels far enough to rule out jitter, and isn't an impossible jump. Speeds are in torso lengths per second. |
 | `sticks.js` | Finds tape-coloured blobs near the hands in a small copy of the frame. |
 | `kit.js` | Pieces, the standard layout and the "follow me" transform. |
-| `audio.js` | Synthesized drum sounds with Web Audio. They still play with the silent switch on (Safari 17+). |
+| `drawkit.js` | Draws the rock kit into the hit areas. |
+| `audio.js` | Plays the samples with Web Audio. They still play with the silent switch on (Safari 17+). |
 
 To run it locally: `python3 -m http.server` and open `http://localhost:8000`. The camera only works on
 `localhost` or over https.

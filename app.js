@@ -3,7 +3,8 @@
 // -> stroke detection -> zone lookup -> Web Audio.
 import { FilesetResolver, PoseLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs';
 import { PIECE, layoutKit, DEFAULT_ANCHOR, toLive, fromLive, clampRect, zoneAt } from './kit.js';
-import { Slots, StrokeTracker, tuned, dist } from './detect.js';
+import { Slots, StrokeTracker, OneEuro, tuned, dist } from './detect.js';
+import { drawKit } from './drawkit.js';
 import { StickFinder } from './sticks.js';
 import { initAudio, playSound, resumeAudio } from './audio.js';
 
@@ -26,11 +27,11 @@ const settings = Object.assign({
 }, store.get('airdrums.settings.v1', {}));
 const saveSettings = () => store.set('airdrums.settings.v1', settings);
 
-let kit = store.get('airdrums.kit.v2', null);
+let kit = store.get('airdrums.kit.v3', null);
 if (!kit || !Array.isArray(kit.zones) || !kit.zones.every(z => PIECE[z.id]) || kit.zones.length !== Object.keys(PIECE).length) {
   kit = { anchor: structuredClone(DEFAULT_ANCHOR), zones: layoutKit(DEFAULT_ANCHOR.hip, DEFAULT_ANCHOR.scale, 16 / 9, settings.lefty) };
 }
-const saveKit = () => store.set('airdrums.kit.v2', kit);
+const saveKit = () => store.set('airdrums.kit.v3', kit);
 
 // ---------- Pose ----------
 // MediaPipe landmarks: 11/12 shoulders, 13/14 elbows, 15/16 wrists, 17/18 pinkies,
@@ -145,12 +146,12 @@ const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFram
 let pose = null, poseTime = 0, tips = null, lastTipT = -Infinity, handKind = 'hand';
 let body = null, smoothScale = null;
 let handSlots = new Slots(2), footSlots = new Slots(2);
-let strokes = {};
+let strokes = {}, filters = {};
 let footRest = [[], []], pedalOpen = false;
 const recentPoses = [], flashes = {}, marks = [], hitLog = [];
 
 function resetTracking() {
-  handSlots = new Slots(2); footSlots = new Slots(2); strokes = {}; footRest = [[], []];
+  handSlots = new Slots(2); footSlots = new Slots(2); strokes = {}; filters = {}; footRest = [[], []];
 }
 
 function stroke(key, gen) {
@@ -211,8 +212,15 @@ function handlePose(p, t, foundTips, aspect) {
   }
   if (kind !== handKind) { handKind = kind; handSlots = new Slots(2); }
 
-  const hands = handSlots.assign(cands, t, aspect, scale, 0.9);
-  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6);
+  // Smooth each track's jitter without slowing real strokes.
+  const smooth = (key, gen, pt) => {
+    if (!pt) return null;
+    let f = filters[key];
+    if (!f || f.gen !== gen) f = filters[key] = { gen, f: new OneEuro() };
+    return f.f.filter(pt, t, aspect, scale);
+  };
+  const hands = handSlots.assign(cands, t, aspect, scale, 0.9).map((pt, i) => smooth(kind + i, handSlots.gen[i], pt));
+  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6).map((pt, i) => smooth('f' + i, footSlots.gen[i], pt));
   const live = liveZones();
   updatePedal(feet, t, scale, live);
 
@@ -222,13 +230,16 @@ function handlePose(p, t, foundTips, aspect) {
     if (!pt) return;
     const st = stroke('h' + i, handSlots.gen[i]).update(pt, t, aspect, scale, tuned(kind, s));
     const z = st && zoneAt(live, st.point, false);
-    if (z) hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
+    // The stick must come down onto the piece from above, not drift into it.
+    if (z && st.top <= z.y + 0.4 * z.h) hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
   });
   feet.forEach((pt, i) => {
     if (!pt) return;
     const st = stroke('f' + i, footSlots.gen[i]).update(pt, t, aspect, scale, tuned('foot', s));
     const z = st && zoneAt(live, st.point, true);
-    if (z) hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
+    // A kick or pedal lands on the floor: ignore foot twitches in the air.
+    const floor = Math.max(...footRest[i].map(h => h[1]), st?.point.y ?? 0);
+    if (z && (floor - st.point.y) / scale < 0.06) hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
   });
   for (const h of hits) hit(h.id, h.sound, h.velocity, h.point);
 }
@@ -287,22 +298,23 @@ function draw() {
     g2.fillRect(view.x, view.y, view.w, view.h);
   }
 
-  for (const z of liveZones()) {
-    const p = PIECE[z.id], f = flashes[z.id];
-    const k = f ? Math.max(0, 1 - (now - f.t) / 300) : 0;
-    const x = toX(z.x), y = toY(z.y), w = z.w * view.w, h = z.h * view.h, grow = k * 0.06;
-    g2.beginPath();
-    g2.roundRect(x - w * grow / 2, y - h * grow / 2, w * (1 + grow), h * (1 + grow), 12);
-    g2.globalAlpha = 0.16 + 0.6 * k * (0.5 + 0.5 * (f?.v ?? 1));
-    g2.fillStyle = p.color; g2.fill();
-    g2.globalAlpha = 1;
-    g2.lineWidth = editing ? 3 : 2;
-    g2.setLineDash(editing ? [8, 5] : []);
-    g2.strokeStyle = p.color; g2.stroke();
-    g2.setLineDash([]);
-    label(z.id === 'hihat' && pedalOpen ? 'Hi-hat (open)' : p.name, x + w / 2, y + h / 2, w < 70 ? 12 : 14);
-    if (editing) {
-      g2.beginPath(); g2.arc(x + w, y + h, 11, 0, Math.PI * 2);
+  const live = liveZones();
+  const px = Object.fromEntries(live.map(z => [z.id, { x: toX(z.x), y: toY(z.y), w: z.w * view.w, h: z.h * view.h }]));
+  const fx = id => {
+    const f = flashes[id], age = f ? now - f.t : Infinity;
+    const flash = Math.max(0, 1 - age / 280) * (0.6 + 0.4 * (f?.v ?? 1));
+    const wobble = age < 900 ? 0.1 * (f?.v ?? 1) * Math.exp(-age / 250) * Math.sin(age / 45) : 0;
+    return { flash, wobble };
+  };
+  drawKit(g2, px, { fx, pedalOpen, lefty: settings.lefty });
+
+  if (editing) { // hit areas, names and resize handles
+    for (const z of live) {
+      const p = PIECE[z.id], r = px[z.id];
+      g2.beginPath(); g2.roundRect(r.x, r.y, r.w, r.h, 10);
+      g2.lineWidth = 2; g2.setLineDash([8, 5]); g2.strokeStyle = p.color; g2.stroke(); g2.setLineDash([]);
+      label(p.name, r.x + r.w / 2, r.y + r.h / 2, r.w < 70 ? 12 : 14);
+      g2.beginPath(); g2.arc(r.x + r.w, r.y + r.h, 11, 0, Math.PI * 2);
       g2.fillStyle = '#fff'; g2.fill();
       g2.strokeStyle = p.color; g2.lineWidth = 3; g2.stroke();
     }
@@ -390,7 +402,7 @@ $('go').addEventListener('click', async () => {
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot use the camera here. Open the page over https in Safari or Chrome.');
     setStatus('Starting sound…');
-    await initAudio();
+    await initAudio((n, of) => setStatus(`Loading rock kit sounds… ${n} of ${of}`));
     setStatus('Starting camera…');
     await startCamera();
     setStatus('Loading body tracking… (first time takes a moment)');
@@ -564,6 +576,7 @@ canvas.addEventListener('pointercancel', endDrag);
 window.airdrums = {
   feed(landmarks, tSec, aspect = 16 / 9, tipsFound = null) { handlePose(readPose(landmarks, aspect, false), tSec, tipsFound, aspect); },
   hits: hitLog, settings,
+  tap(id) { hit(id, id, 0.9, null); },
   get zones() { return liveZones(); },
   get pedalOpen() { return pedalOpen; },
 };
