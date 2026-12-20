@@ -28,8 +28,9 @@ button{cursor:pointer}
 :focus-visible{outline:3px solid var(--hot);outline-offset:2px}
 
 /* Stage */
-#stage{position:fixed;inset:0;touch-action:none}
-#video{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+#stage{position:fixed;inset:0;touch-action:none;z-index:1}
+#video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:var(--bg);pointer-events:none}
+#video.mirror{transform:scaleX(-1)}
 
 /* Start screen */
 #start{position:fixed;inset:0;overflow:auto;display:grid;align-items:center;z-index:5;background:var(--bg);
@@ -53,6 +54,7 @@ ol li::before{content:counter(s);display:grid;place-items:center;width:30px;heig
 .hud{position:fixed;z-index:3;display:flex;gap:10px;align-items:flex-start}
 #stats{top:calc(12px + var(--safe-t));left:calc(12px + var(--safe-l));flex-direction:column;gap:0;padding:8px 12px;border-radius:12px;
   background:rgba(13,14,17,.72);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);font-size:13px;font-variant-numeric:tabular-nums}
+#stats{max-width:min(300px,40vw)}
 #stats .ok{color:#69db7c}#stats .no{color:#ffa94d}
 #tools{top:calc(12px + var(--safe-t));right:calc(12px + var(--safe-r));gap:16px}
 .icon{width:48px;height:48px;border-radius:50%;border:0;display:grid;place-items:center;background:rgba(13,14,17,.72);
@@ -141,6 +143,7 @@ select{min-height:44px;border-radius:12px;border:1px solid var(--line);backgroun
   <span id="ms">– ms tracking</span>
   <span id="track" class="no">Looking for you…</span>
   <span id="tape" class="no" hidden></span>
+  <span id="missStats" hidden></span>
 </div>
 
 <div class="hud" id="tools" hidden>
@@ -165,6 +168,7 @@ select{min-height:44px;border-radius:12px;border:1px solid var(--line);backgroun
   <label class="f m"><span>Kit</span>
     <select id="lefty"><option value="right">Right-handed</option><option value="left">Left-handed</option></select></label>
   <label class="chk"><input type="checkbox" id="follow"> Kit follows me</label>
+  <label class="chk"><input type="checkbox" id="debug"> Show why notes are missed</label>
   <label class="f m"><span>Stick tips</span>
     <select id="tipMode"><option value="hands">Guess from hands</option><option value="tape">Track coloured tape</option></select></label>
   <div class="row" id="tapeOpts">
@@ -174,7 +178,7 @@ select{min-height:44px;border-radius:12px;border:1px solid var(--line);backgroun
       <input type="range" id="tol" min="0.5" max="2" step="0.1"></label>
   </div>
   <label class="f"><span>Sensitivity <b id="sensV"></b></span>
-    <input type="range" id="sens" min="0.5" max="2.5" step="0.05"></label>
+    <input type="range" id="sens" min="0.5" max="4" step="0.05"></label>
   <label class="f" id="stickRow"><span>Stick length guess <b id="stickV"></b></span>
     <input type="range" id="stick" min="0" max="1.4" step="0.05"></label>
   <label class="f m"><span>Tracking model</span>

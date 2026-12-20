@@ -23,7 +23,7 @@ const store = {
 
 const settings = Object.assign({
   sensitivity: 1, stick: 0.6, model: 'lite', facing: 'user', skeleton: true,
-  follow: true, lefty: false, sticks: false, stickColor: null, tol: 1,
+  follow: true, lefty: false, sticks: false, stickColor: null, tol: 1, debug: false,
 }, store.get('airdrums.settings.v1', {}));
 const saveSettings = () => store.set('airdrums.settings.v1', settings);
 
@@ -66,8 +66,8 @@ function readPose(lm, aspect, mirror) {
   const hip = mid(ok(23), ok(24));
   const scale = sh && hip ? Math.max(Math.hypot((sh.x - hip.x) * aspect, sh.y - hip.y), 0.05) : null;
   const arms = [[15, 13, 19, 17], [16, 14, 20, 18]].map(([w, e, i, k]) => {
-    const W = ok(w);
-    return W ? { wrist: W, tip: estimateTip(W, ok(e), ok(i), ok(k), aspect) } : null;
+    const W = ok(w, 0.15); // fast strokes blur the wrist and lower its visibility score
+    return W ? { wrist: W, tip: estimateTip(W, ok(e, 0.15), ok(i), ok(k), aspect) } : null;
   }).filter(Boolean);
   // Middle of heel and toe moves for both heel-up and heel-down kicking.
   const feet = [[29, 31, 27], [30, 32, 28]].map(([h, t, a]) => mid(ok(h), ok(t)) ?? ok(a)).filter(Boolean);
@@ -85,9 +85,11 @@ async function startCamera() {
   stream?.getTracks().forEach(t => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
-    video: { facingMode: settings.facing, width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 60 } },
+    // Small frames: the pose model shrinks them anyway, and they arrive faster.
+    video: { facingMode: settings.facing, width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 60 } },
   });
   video.srcObject = stream;
+  video.classList.toggle('mirror', mirrored());
   await video.play();
   resetTracking();
 }
@@ -101,7 +103,8 @@ async function loadModel() {
     runningMode: 'VIDEO', numPoses: 1,
     minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
   });
-  try { landmarker = await make('GPU'); } catch (e) { console.warn('GPU failed, using CPU', e); landmarker = await make('CPU'); }
+  try { landmarker = await make('GPU'); delegate = 'GPU'; }
+  catch (e) { console.warn('GPU failed, using CPU', e); landmarker = await make('CPU'); delegate = 'CPU'; }
 }
 
 const aspectNow = () => (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9);
@@ -119,7 +122,7 @@ function findTips(p, aspect) {
     .slice(0, 3);
 }
 
-let lastVideoTime = -1;
+let lastVideoTime = -1, delegate = '';
 const stats = { frames: [], ms: 0 };
 function onFrame() {
   if (!running) return;
@@ -136,9 +139,10 @@ function onFrame() {
     stats.frames.push(t0);
     handlePose(p, t0 / 1000, tips, aspect);
   }
-  draw();
   schedule();
 }
+// Drawing runs on its own loop so a slow frame of drawing never delays tracking.
+function drawLoop() { if (running) { draw(); requestAnimationFrame(drawLoop); } }
 const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFrameCallback(onFrame) : requestAnimationFrame(onFrame));
 
 // ---------- Tracking + hits ----------
@@ -229,19 +233,35 @@ function handlePose(p, t, foundTips, aspect) {
   hands.forEach((pt, i) => {
     if (!pt) return;
     const st = stroke('h' + i, handSlots.gen[i]).update(pt, t, aspect, scale, tuned(kind, s));
-    const z = st && zoneAt(live, st.point, false);
+    if (!st) return;
+    if (st.rejected) return miss(st.rejected, st.point);
+    const z = zoneAt(live, st.point, false);
+    if (!z) return miss('no drum here', st.point);
     // The stick must come down onto the piece from above, not drift into it.
-    if (z && st.top <= z.y + 0.4 * z.h) hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
+    if (st.top > z.y + 0.7 * z.h) return miss('came from below', st.point);
+    hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
   });
   feet.forEach((pt, i) => {
     if (!pt) return;
     const st = stroke('f' + i, footSlots.gen[i]).update(pt, t, aspect, scale, tuned('foot', s));
-    const z = st && zoneAt(live, st.point, true);
+    if (!st) return;
+    if (st.rejected) return miss(st.rejected, st.point);
+    const z = zoneAt(live, st.point, true);
+    if (!z) return miss('no pedal here', st.point);
     // A kick or pedal lands on the floor: ignore foot twitches in the air.
-    const floor = Math.max(...footRest[i].map(h => h[1]), st?.point.y ?? 0);
-    if (z && (floor - st.point.y) / scale < 0.06) hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
+    const floor = Math.max(...footRest[i].map(h => h[1]), st.point.y);
+    if ((floor - st.point.y) / scale > 0.08) return miss('foot in the air', st.point);
+    hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
   });
   for (const h of hits) hit(h.id, h.sound, h.velocity, h.point);
+}
+
+/** A stroke that didn't play: counted, and labelled on screen when debugging. */
+const misses = [];
+function miss(reason, point) {
+  const now = performance.now();
+  misses.push({ reason, point, t: now });
+  while (misses.length && now - misses[0].t > 10000) misses.shift();
 }
 
 function hit(zoneId, sound, velocity, point) {
@@ -259,7 +279,7 @@ let view = { x: 0, y: 0, w: 1, h: 1 }, dpr = 1;
 const toX = x => view.x + x * view.w, toY = y => view.y + y * view.h;
 
 function resize() {
-  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  dpr = Math.min(window.devicePixelRatio || 1, 1.5); // the overlay doesn't need full retina sharpness
   canvas.width = Math.round(innerWidth * dpr);
   canvas.height = Math.round(innerHeight * dpr);
   canvas.style.width = innerWidth + 'px';
@@ -286,17 +306,9 @@ function draw() {
   fitView();
   const now = performance.now();
   g2.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g2.fillStyle = '#0d0e11';
-  g2.fillRect(0, 0, innerWidth, innerHeight);
-
-  if (video.readyState >= 2) {
-    g2.save();
-    if (mirrored()) { g2.translate(view.x + view.w, view.y); g2.scale(-1, 1); g2.drawImage(video, 0, 0, view.w, view.h); }
-    else g2.drawImage(video, view.x, view.y, view.w, view.h);
-    g2.restore();
-    g2.fillStyle = 'rgba(0,0,0,.28)';
-    g2.fillRect(view.x, view.y, view.w, view.h);
-  }
+  g2.clearRect(0, 0, innerWidth, innerHeight); // the camera <video> shows through underneath
+  g2.fillStyle = 'rgba(0,0,0,.25)';
+  g2.fillRect(view.x, view.y, view.w, view.h);
 
   const live = liveZones();
   const px = Object.fromEntries(live.map(z => [z.id, { x: toX(z.x), y: toY(z.y), w: z.w * view.w, h: z.h * view.h }]));
@@ -354,6 +366,14 @@ function draw() {
     });
   }
 
+  if (settings.debug) for (const m of misses) { // why strokes didn't play
+    const age = now - m.t;
+    if (age > 900) continue;
+    g2.globalAlpha = 1 - age / 900;
+    label(m.reason, toX(m.point.x), toY(m.point.y) + 22, 13);
+    g2.globalAlpha = 1;
+  }
+
   while (marks.length && now - marks[0].t > 400) marks.shift();
   for (const m of marks) {
     const k = 1 - (now - m.t) / 400;
@@ -371,7 +391,16 @@ function updateHud(now) {
   if (now - hudAt < 250) return;
   hudAt = now;
   while (stats.frames.length && now - stats.frames[0] > 1000) stats.frames.shift();
-  $('fps').textContent = `${stats.frames.length} fps`;
+  $('fps').textContent = `${stats.frames.length} fps · ${delegate || '…'} · ${video.videoWidth}×${video.videoHeight}`;
+  const ms = $('missStats');
+  ms.hidden = !settings.debug;
+  if (settings.debug) {
+    const played = hitLog.filter(h => now - h.t < 10000).length;
+    const why = {};
+    for (const m of misses) why[m.reason] = (why[m.reason] || 0) + 1;
+    const top = Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([r, n]) => `${r} ${n}`).join(', ');
+    ms.textContent = `Last 10 s: ${played} played, ${misses.length} missed${top ? ' (' + top + ')' : ''}`;
+  }
   $('ms').textContent = `${stats.ms.toFixed(0)} ms tracking`;
   const seen = pose && now / 1000 - poseTime < 0.3;
   $('track').textContent = seen ? 'Tracking you' : 'Looking for you…';
@@ -412,6 +441,7 @@ $('go').addEventListener('click', async () => {
     try { await navigator.wakeLock?.request('screen'); } catch {}
     running = true;
     schedule();
+    requestAnimationFrame(drawLoop);
     toast(settings.follow ? 'Sit down and play. The kit follows you.' : 'Tap the gear, then “Fit kit to me”', 4000);
   } catch (e) {
     console.error(e);
@@ -479,6 +509,10 @@ $('bFit').addEventListener('click', () => {
     toast('Kit fitted to you. Drag zones to fine-tune.');
   }, 5000);
 });
+
+const debug = $('debug');
+debug.checked = settings.debug;
+debug.addEventListener('change', () => { settings.debug = debug.checked; saveSettings(); });
 
 const follow = $('follow'), lefty = $('lefty');
 follow.checked = settings.follow; lefty.value = settings.lefty ? 'left' : 'right';

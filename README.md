@@ -32,6 +32,12 @@ For full screen, tap Share → **Add to Home Screen** and open it from there.
   sharply (lowering your hands to rest eases to a stop and is ignored), and the stick must lift again before its next
   hit. Kicks and pedal hits only count when the foot lands back near the floor.
 
+- **Speed:** the camera runs at 640×360 (the pose model shrinks frames anyway) and is shown directly under a
+  lightweight overlay; tracking and drawing run on separate loops. Hit checks adapt to the frame rate, so fast strokes
+  still count at 20–30 fps.
+- **Show why notes are missed** (setup): labels each stroke that didn't play with the reason, and the corner panel
+  counts played and missed strokes over the last 10 seconds. Use it to tune **Sensitivity** (now up to 4×).
+
 ### Drum samples
 `sounds/` holds the "The Black Pearl" drum kit by Glen MacArthur (Pearl drums, Sabian and Paiste cymbals), taken from
 the Hydrogen drum kit collection and licensed under the GNU GPL version 2 (`sounds/LICENSE-GPL-2.txt`). The files were

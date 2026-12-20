@@ -14,14 +14,19 @@ export const dist = (a, b, aspect, scale) => Math.hypot((a.x - b.x) * aspect, a.
 export class Slots {
   constructor(n) { this.n = n; this.s = Array.from({ length: n }, () => null); this.gen = Array(n).fill(0); }
 
-  /** Returns one point (or null) per slot. `gate` is the largest jump allowed, in torso lengths. */
+  /**
+   * Returns one point (or null) per slot. `gate` is the largest jump allowed from the
+   * predicted position, in torso lengths; it grows with the time since the slot was last
+   * seen, so fast strokes at a low frame rate don't break the track.
+   */
   assign(cands, t, aspect, scale, gate = 0.8) {
-    const preds = this.s.map(s => (s && t - s.t < 0.25 ? { x: s.x + s.vx * (t - s.t), y: s.y + s.vy * (t - s.t) } : null));
+    const preds = this.s.map(s => (s && t - s.t < 0.3 ? { x: s.x + s.vx * (t - s.t), y: s.y + s.vy * (t - s.t) } : null));
+    const gates = this.s.map(s => gate + (s ? 12 * Math.max(0, t - s.t) : 0));
     const cost = (slot, c) => {
-      if (c < 0) return gate; // slot gets nothing this frame
+      if (c < 0) return gates[slot]; // slot gets nothing this frame
       if (!preds[slot]) return gate * 0.6; // free slot takes a new point
       const d = dist(preds[slot], cands[c], aspect, scale);
-      return d <= gate ? d : Infinity;
+      return d <= gates[slot] ? d : Infinity;
     };
     // Try every way of handing out candidates (n is 2, candidates are few).
     let best = null, bestCost = Infinity;
@@ -42,7 +47,7 @@ export class Slots {
     return this.s.map((s, i) => {
       const c = best ? best[i] : -1;
       if (c < 0) {
-        if (s && t - s.t >= 0.25) this.s[i] = null; // lost
+        if (s && t - s.t >= 0.3) this.s[i] = null; // lost
         return null;
       }
       const p = cands[c];
@@ -65,7 +70,7 @@ export class Slots {
  * it's fast (so strokes don't lag). Speed is measured in torso lengths per second.
  */
 export class OneEuro {
-  constructor(minCutoff = 2.5, beta = 1.5, dCutoff = 4) { Object.assign(this, { minCutoff, beta, dCutoff }); this.prev = null; }
+  constructor(minCutoff = 3, beta = 3, dCutoff = 4) { Object.assign(this, { minCutoff, beta, dCutoff }); this.prev = null; }
   static alpha(cutoff, dt) { const tau = 1 / (2 * Math.PI * cutoff); return 1 / (1 + tau / dt); }
   filter(p, t, aspect, scale) {
     if (!this.prev) { this.prev = { x: p.x, y: p.y }; this.dx = 0; this.dy = 0; this.t = t; return { ...this.prev }; }
@@ -86,33 +91,35 @@ export class OneEuro {
  * - a hand being lowered, which slows down gently;
  * - jumps no real stick can make (tracking glitches);
  * - a second stroke before the stick has lifted again after the last hit.
+ * Returns { point, top, velocity } for a hit, or { rejected, point } for a stroke
+ * that didn't count (shown on screen with "Show why notes are missed").
  */
 export class StrokeTracker {
   constructor() {
     this.last = null; this.vy = 0; this.inStroke = false; this.peak = 0; this.tPeak = 0;
     this.low = null; this.top = 0; this.lastHit = -Infinity; this.recent = [];
-    this.armed = true; this.armY = 0;
+    this.armed = true; this.armY = 0; this.unarmed = false; this.frame = 1 / 30;
   }
 
   update(p, t, aspect, scale, tune) {
     this.recent.push([t, p.y]);
-    while (this.recent.length && t - this.recent[0][0] > 0.35) this.recent.shift();
+    while (this.recent.length && t - this.recent[0][0] > 0.4) this.recent.shift();
     const last = this.last; this.last = { x: p.x, y: p.y, t };
     if (!last) return null;
     const dt = t - last.t;
-    if (dt <= 0.001 || dt >= 0.15) return this.cancel();
+    if (dt <= 0.001 || dt >= 0.25) return this.cancel();
+    this.frame = 0.9 * this.frame + 0.1 * Math.min(dt, 0.1); // typical time between frames
 
     const sc = Math.max(scale, 0.05);
     if (dist(p, last, aspect, sc) / dt > tune.glitch) { this.recent = [[t, p.y]]; return this.cancel(); }
     if (!this.armed && (this.armY - p.y) / sc > tune.rearm) this.armed = true;
 
     const vy = (p.y - last.y) / dt / sc; // + = downward
-    this.vy = 0.65 * vy + 0.35 * this.vy;
+    this.vy = 0.8 * vy + 0.2 * this.vy;
 
     if (this.vy > tune.start) {
       if (!this.inStroke) {
-        if (!this.armed) return null;
-        this.inStroke = true; this.peak = 0; this.low = { x: p.x, y: p.y };
+        this.inStroke = true; this.peak = 0; this.low = { x: p.x, y: p.y }; this.unarmed = !this.armed;
         this.top = Math.min(...this.recent.map(r => r[1])); // where the stroke began
       }
       if (this.vy > this.peak) { this.peak = this.vy; this.tPeak = t; }
@@ -121,12 +128,15 @@ export class StrokeTracker {
     }
     if (!this.inStroke) return null;
     if (p.y > this.low.y) this.low = { x: p.x, y: p.y };
-    if (this.vy >= this.peak * 0.25) return null; // still travelling down
+    if (this.vy >= this.peak * 0.3) return null; // still travelling down
     this.inStroke = false;
-    if (this.peak < tune.start * 1.3) return null;           // too slow overall
-    if (t - this.tPeak > tune.impact) return null;           // eased to a stop: lowering, not hitting
-    if ((this.low.y - this.top) / sc < tune.travel) return null; // too short: jitter
-    if (t - this.lastHit <= 0.07) return null;
+    const no = rejected => ({ rejected, point: this.low });
+    if (this.peak < tune.start * 1.15) return no('too slow');
+    // A real hit stops within a few frames; easing to a stop is a hand being lowered.
+    if (t - this.tPeak > Math.max(tune.impact, 2.5 * this.frame)) return no('slowed down gently');
+    if ((this.low.y - this.top) / sc < tune.travel) return no('stroke too short');
+    if (this.unarmed) return no('lift the stick between hits');
+    if (t - this.lastHit <= 0.06) return no('too soon after last hit');
     this.lastHit = t;
     this.armed = false; this.armY = this.low.y;
     const n = (this.peak - tune.start) / Math.max(tune.max - tune.start, 0.01);
@@ -138,9 +148,9 @@ export class StrokeTracker {
 
 /** Base thresholds (torso lengths per second / torso lengths / seconds). Divided by sensitivity. */
 export const TUNING = {
-  hand:  { start: 1.6, max: 8,  travel: 0.14, glitch: 30, rearm: 0.06, impact: 0.1 },
-  stick: { start: 2.2, max: 13, travel: 0.20, glitch: 40, rearm: 0.08, impact: 0.1 },
-  foot:  { start: 0.6, max: 3,  travel: 0.05, glitch: 15, rearm: 0.025, impact: 0.12 },
+  hand:  { start: 1.2, max: 7,  travel: 0.10, glitch: 40, rearm: 0.04, impact: 0.12 },
+  stick: { start: 1.6, max: 12, travel: 0.14, glitch: 50, rearm: 0.05, impact: 0.12 },
+  foot:  { start: 0.5, max: 3,  travel: 0.04, glitch: 20, rearm: 0.02, impact: 0.15 },
 };
 
 export function tuned(kind, sensitivity) {

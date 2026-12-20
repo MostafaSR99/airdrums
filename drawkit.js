@@ -69,10 +69,12 @@ function cymbal(g, r, { tilt = 0, flash = 0, wobble = 0, thin = 0.24 } = {}) {
   g.rotate(tilt + wobble);
   const gr = g.createRadialGradient(-rx * 0.15, -ry * 0.4, rx * 0.04, 0, 0, rx);
   gr.addColorStop(0, '#fff1b8'); gr.addColorStop(0.18, '#f1c766'); gr.addColorStop(0.6, '#c9922f'); gr.addColorStop(1, '#7e5216');
-  if (flash > 0) { g.shadowColor = `rgba(255,214,110,${flash})`; g.shadowBlur = 30 * flash; }
   g.fillStyle = gr;
   g.beginPath(); g.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2); g.fill();
-  g.shadowBlur = 0;
+  if (flash > 0) { // glow without shadowBlur, which is slow on phones
+    g.fillStyle = `rgba(255,226,140,${0.45 * flash})`;
+    g.beginPath(); g.ellipse(0, 0, rx * 1.08, ry * 1.25, 0, 0, Math.PI * 2); g.fill();
+  }
   // Lathe rings
   g.strokeStyle = 'rgba(90,55,10,.28)'; g.lineWidth = 1;
   for (let i = 2; i <= 6; i++) { g.beginPath(); g.ellipse(0, 0, rx * i / 7, ry * i / 7, 0, 0, Math.PI * 2); g.stroke(); }
