@@ -28,13 +28,9 @@ For full screen, tap Share → **Add to Home Screen** and open it from there.
 - **Rock kit look and sound:** a drawn kit (wine-red shells, chrome, bronze cymbals, bass drum with pedals) that you
   aim at: a note plays only when a stick lands on that piece. Sounds are real recorded samples with five loudness
   layers each, with rock EQ and compression, a stereo spread and a little room reverb.
-- **Fewer unwanted notes:** jitter smoothing (One Euro filter); a hit must come down onto the piece from above, stop
-  sharply (lowering your hands to rest eases to a stop and is ignored), and the stick must lift again before its next
-  hit. Kicks and pedal hits only count when the foot lands back near the floor.
-
 - **Speed:** the camera runs at 640×360 (the pose model shrinks frames anyway) and is shown directly under a
-  lightweight overlay; tracking and drawing run on separate loops. Hit checks adapt to the frame rate, so fast strokes
-  still count at 20–30 fps.
+  lightweight overlay; tracking and drawing run on separate loops. Tracks tolerate dropped frames and the bigger
+  jumps between frames at 20–30 fps, so fast strokes still count.
 - **Show why notes are missed** (setup): labels each stroke that didn't play with the reason, and the corner panel
   counts played and missed strokes over the last 10 seconds. Use it to tune **Sensitivity** (now up to 4×).
 

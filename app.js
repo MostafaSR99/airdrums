@@ -3,7 +3,7 @@
 // -> stroke detection -> zone lookup -> Web Audio.
 import { FilesetResolver, PoseLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs';
 import { PIECE, layoutKit, DEFAULT_ANCHOR, toLive, fromLive, clampRect, zoneAt } from './kit.js';
-import { Slots, StrokeTracker, OneEuro, tuned, dist } from './detect.js';
+import { Slots, StrokeTracker, tuned, dist } from './detect.js';
 import { drawKit } from './drawkit.js';
 import { StickFinder } from './sticks.js';
 import { initAudio, playSound, resumeAudio } from './audio.js';
@@ -150,12 +150,12 @@ const schedule = () => (video.requestVideoFrameCallback ? video.requestVideoFram
 let pose = null, poseTime = 0, tips = null, lastTipT = -Infinity, handKind = 'hand';
 let body = null, smoothScale = null;
 let handSlots = new Slots(2), footSlots = new Slots(2);
-let strokes = {}, filters = {};
+let strokes = {};
 let footRest = [[], []], pedalOpen = false;
 const recentPoses = [], flashes = {}, marks = [], hitLog = [];
 
 function resetTracking() {
-  handSlots = new Slots(2); footSlots = new Slots(2); strokes = {}; filters = {}; footRest = [[], []];
+  handSlots = new Slots(2); footSlots = new Slots(2); strokes = {}; footRest = [[], []];
 }
 
 function stroke(key, gen) {
@@ -216,15 +216,8 @@ function handlePose(p, t, foundTips, aspect) {
   }
   if (kind !== handKind) { handKind = kind; handSlots = new Slots(2); }
 
-  // Smooth each track's jitter without slowing real strokes.
-  const smooth = (key, gen, pt) => {
-    if (!pt) return null;
-    let f = filters[key];
-    if (!f || f.gen !== gen) f = filters[key] = { gen, f: new OneEuro() };
-    return f.f.filter(pt, t, aspect, scale);
-  };
-  const hands = handSlots.assign(cands, t, aspect, scale, 0.9).map((pt, i) => smooth(kind + i, handSlots.gen[i], pt));
-  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6).map((pt, i) => smooth('f' + i, footSlots.gen[i], pt));
+  const hands = handSlots.assign(cands, t, aspect, scale, 0.9);
+  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6);
   const live = liveZones();
   updatePedal(feet, t, scale, live);
 
@@ -237,8 +230,6 @@ function handlePose(p, t, foundTips, aspect) {
     if (st.rejected) return miss(st.rejected, st.point);
     const z = zoneAt(live, st.point, false);
     if (!z) return miss('no drum here', st.point);
-    // The stick must come down onto the piece from above, not drift into it.
-    if (st.top > z.y + 0.7 * z.h) return miss('came from below', st.point);
     hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
   });
   feet.forEach((pt, i) => {
@@ -248,9 +239,6 @@ function handlePose(p, t, foundTips, aspect) {
     if (st.rejected) return miss(st.rejected, st.point);
     const z = zoneAt(live, st.point, true);
     if (!z) return miss('no pedal here', st.point);
-    // A kick or pedal lands on the floor: ignore foot twitches in the air.
-    const floor = Math.max(...footRest[i].map(h => h[1]), st.point.y);
-    if ((floor - st.point.y) / scale > 0.08) return miss('foot in the air', st.point);
     hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
   });
   for (const h of hits) hit(h.id, h.sound, h.velocity, h.point);
