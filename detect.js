@@ -86,7 +86,7 @@ export class StrokeTracker {
     if (dist(p, last, aspect, sc) / dt > tune.glitch) { this.recent = [[t, p.y]]; return this.cancel(); }
 
     const vy = (p.y - last.y) / dt / sc; // + = downward
-    this.vy = 0.65 * vy + 0.35 * this.vy;
+    this.vy = 0.8 * vy + 0.2 * this.vy; // light smoothing: follow the real motion
 
     if (this.vy > tune.start) {
       if (!this.inStroke) {
@@ -99,13 +99,13 @@ export class StrokeTracker {
     }
     if (!this.inStroke) return null;
     if (p.y > this.low.y) this.low = { x: p.x, y: p.y };
-    if (this.vy >= this.peak * 0.25) return null; // still travelling down
+    if (this.vy >= this.peak * 0.5) return null; // still travelling down; hit as soon as it brakes
     this.inStroke = false;
     if ((this.low.y - this.top) / sc < tune.travel) return { rejected: 'stroke too short', point: this.low };
-    if (t - this.lastHit <= 0.07) return null;
+    if (t - this.lastHit <= 0.035) return null; // allows double strokes and rolls
     this.lastHit = t;
     const n = (this.peak - tune.start) / Math.max(tune.max - tune.start, 0.01);
-    return { point: this.low, velocity: 0.15 + 0.85 * Math.min(Math.max(n, 0), 1) };
+    return { point: this.low, velocity: 0.35 + 0.65 * Math.min(Math.max(n, 0), 1) }; // small fast strokes stay audible
   }
 
   cancel() { this.inStroke = false; this.vy = 0; return null; }
@@ -113,9 +113,9 @@ export class StrokeTracker {
 
 /** Base thresholds (torso lengths per second / torso lengths). Divided by sensitivity. */
 export const TUNING = {
-  hand:  { start: 1.4, max: 7,  travel: 0.12, glitch: 40 },
-  stick: { start: 2.0, max: 12, travel: 0.18, glitch: 50 },
-  foot:  { start: 0.5, max: 3,  travel: 0.04, glitch: 20 },
+  hand:  { start: 0.9, max: 6,  travel: 0.07, glitch: 50 },
+  stick: { start: 1.2, max: 10, travel: 0.09, glitch: 60 },
+  foot:  { start: 0.4, max: 3,  travel: 0.03, glitch: 25 },
 };
 
 export function tuned(kind, sensitivity) {

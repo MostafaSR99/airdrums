@@ -28,9 +28,11 @@ For full screen, tap Share → **Add to Home Screen** and open it from there.
 - **Rock kit look and sound:** a drawn kit (wine-red shells, chrome, bronze cymbals, bass drum with pedals) that you
   aim at: a note plays only when a stick lands on that piece. Sounds are real recorded samples with five loudness
   layers each, with rock EQ and compression, a stereo spread and a little room reverb.
-- **Speed:** the camera runs at 640×360 (the pose model shrinks frames anyway) and is shown directly under a
-  lightweight overlay; tracking and drawing run on separate loops. Tracks tolerate dropped frames and the bigger
-  jumps between frames at 20–30 fps, so fast strokes still count.
+- **Built for fast drumming:** body tracking runs in a background worker (`pose-worker.js`), so it never blocks the
+  page. Taped stick tips are tracked on every camera frame (up to 60 fps), independent of the body tracker. The
+  camera runs at 640×360 under a lightweight overlay. Hit detection is tuned for maximum sensitivity: light smoothing,
+  low speed and distance limits, a hit counts as soon as the stick brakes, and the same stick can hit again after 35 ms
+  (doubles and rolls). Tracks tolerate dropped frames and big jumps between frames.
 - **Show why notes are missed** (setup): labels each stroke that didn't play with the reason, and the corner panel
   counts played and missed strokes over the last 10 seconds. Use it to tune **Sensitivity** (now up to 4×).
 
@@ -42,7 +44,8 @@ processed (EQ, compression, level matching) and converted to MP3.
 ### How it works
 | File | What it does |
 |---|---|
-| `app.js` | Camera, MediaPipe Pose Landmarker 1.3.0, drawing, setup UI. |
+| `app.js` | Camera, frame loop, hit handling, drawing, setup UI. |
+| `pose-worker.js` | MediaPipe Pose Landmarker 1.3.0 in a background worker (falls back to the page if unavailable). |
 | `detect.js` | `Slots` follows two sticks (and two feet) by predicted position, ignoring the pose model's left/right labels, which swap when arms cross. `StrokeTracker` finds hits: a fast downward stroke that brakes or bounces back, travels far enough to rule out jitter, and isn't an impossible jump. Speeds are in torso lengths per second. |
 | `sticks.js` | Finds tape-coloured blobs near the hands in a small copy of the frame. |
 | `kit.js` | Pieces, the standard layout and the "follow me" transform. |

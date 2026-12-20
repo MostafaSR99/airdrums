@@ -94,17 +94,42 @@ async function startCamera() {
   resetTracking();
 }
 
+// Body tracking runs in a background worker when the browser allows it, so taped
+// tips, sound and drawing never wait for it. Otherwise it runs on this thread.
+let worker = null, workerReady = false, workerBusy = false, delegate = '', where = '';
+
+function startWorker() {
+  return new Promise((resolve, reject) => {
+    worker?.terminate();
+    workerReady = false; workerBusy = false;
+    worker = new Worker('pose-worker.js');
+    const timer = setTimeout(() => reject(new Error('Tracking worker took too long to start')), 60000);
+    worker.onmessage = ({ data }) => {
+      if (data.type === 'ready') { clearTimeout(timer); workerReady = true; delegate = data.delegate; where = 'background'; resolve(); }
+      else if (data.type === 'error') { clearTimeout(timer); reject(new Error(data.message)); }
+      else if (data.type === 'pose') { workerBusy = false; stats.ms = data.ms; onPose(data.landmarks, data.ts); }
+    };
+    worker.onerror = e => { clearTimeout(timer); reject(new Error(e.message || 'worker error')); };
+    worker.postMessage({ type: 'init', model: MODEL_URL[settings.model], wasm: WASM_PATH });
+  });
+}
+
 async function loadModel() {
+  if (window.Worker && window.createImageBitmap) {
+    try { await startWorker(); landmarker?.close(); landmarker = null; return; }
+    catch (e) { console.warn('Background tracking unavailable, using the page instead:', e); worker?.terminate(); worker = null; }
+  }
   const files = await FilesetResolver.forVisionTasks(WASM_PATH);
   landmarker?.close();
   landmarker = null;
-  const make = delegate => PoseLandmarker.createFromOptions(files, {
-    baseOptions: { modelAssetPath: MODEL_URL[settings.model], delegate },
+  const make = d => PoseLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL_URL[settings.model], delegate: d },
     runningMode: 'VIDEO', numPoses: 1,
     minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
   });
   try { landmarker = await make('GPU'); delegate = 'GPU'; }
   catch (e) { console.warn('GPU failed, using CPU', e); landmarker = await make('CPU'); delegate = 'CPU'; }
+  where = 'page';
 }
 
 const aspectNow = () => (video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9);
@@ -122,22 +147,28 @@ function findTips(p, aspect) {
     .slice(0, 3);
 }
 
-let lastVideoTime = -1, delegate = '';
-const stats = { frames: [], ms: 0 };
+let lastVideoTime = -1;
+const stats = { cam: [], pose: [], ms: 0 };
 function onFrame() {
   if (!running) return;
-  if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
-    const t0 = performance.now();
-    let result = null;
-    try { result = landmarker.detectForVideo(video, t0); } catch (e) { console.warn(e); }
-    const lm = result?.landmarks?.[0];
-    const aspect = aspectNow();
-    const p = lm ? readPose(lm, aspect, mirrored()) : null;
-    const tips = p ? findTips(p, aspect) : null;
-    stats.ms = performance.now() - t0;
-    stats.frames.push(t0);
-    handlePose(p, t0 / 1000, tips, aspect);
+    const ts = performance.now();
+    stats.cam.push(ts);
+    if (worker && workerReady) {
+      if (!workerBusy) { // hand the newest frame to the worker; skip frames while it's busy
+        workerBusy = true;
+        createImageBitmap(video)
+          .then(bitmap => worker.postMessage({ type: 'frame', bitmap, ts }, [bitmap]))
+          .catch(() => { workerBusy = false; });
+      }
+    } else if (landmarker) {
+      let result = null;
+      try { result = landmarker.detectForVideo(video, ts); } catch (e) { console.warn(e); }
+      stats.ms = performance.now() - ts;
+      onPose(result?.landmarks?.[0] ?? null, ts);
+    }
+    trackTips(ts / 1000); // taped tips: every camera frame
   }
   schedule();
 }
@@ -196,8 +227,15 @@ function updatePedal(feet, t, scale, live) {
   pedalOpen = (rest - feet[best].y) / scale > 0.08;
 }
 
-function handlePose(p, t, foundTips, aspect) {
-  pose = p; poseTime = t; tips = foundTips;
+const tapeOn = () => settings.sticks && settings.stickColor;
+const tapeSeen = t => tapeOn() && t - lastTipT < 0.4;
+
+/** A new body pose (from the worker or this thread), `ts` in ms. */
+function onPose(lm, ts, aspect = aspectNow()) {
+  const t = ts / 1000;
+  stats.pose.push(performance.now());
+  const p = lm ? readPose(lm, aspect, mirrored()) : null;
+  pose = p; poseTime = t;
   if (!p) return;
   updateBody(p);
   if (p.hip && p.scale) {
@@ -206,42 +244,47 @@ function handlePose(p, t, foundTips, aspect) {
   }
   const raw = p.scale ?? smoothScale ?? 0.3;
   smoothScale = smoothScale == null ? raw : 0.9 * smoothScale + 0.1 * raw;
-  const scale = smoothScale;
+  feetFromPose(p, t, aspect);
+  // Without visible tape, the stick tips are guessed from the arms.
+  if (!tapeSeen(t)) handsUpdate(p.arms.map(a => a.tip), 'hand', t, aspect);
+}
 
-  // Where are the stick tips? Tape if we can see it, otherwise estimate from the arms.
-  let cands = p.arms.map(a => a.tip), kind = 'hand';
-  if (settings.sticks && settings.stickColor) {
-    if (foundTips?.length) { cands = foundTips; kind = 'stick'; lastTipT = t; }
-    else if (t - lastTipT < 0.4) { cands = []; kind = 'stick'; } // brief loss (motion blur): wait
-  }
+/** Looks for taped tips near the last known hands, on every camera frame. */
+function trackTips(t) {
+  if (!tapeOn() || !pose?.arms.length || !pose.scale) { tips = null; return; }
+  const aspect = aspectNow();
+  tips = findTips(pose, aspect);
+  if (tips?.length) { lastTipT = t; handsUpdate(tips, 'stick', t, aspect); }
+  else if (tapeSeen(t)) handsUpdate([], 'stick', t, aspect); // brief loss (motion blur): wait
+}
+
+function handsUpdate(cands, kind, t, aspect) {
   if (kind !== handKind) { handKind = kind; handSlots = new Slots(2); }
-
-  const hands = handSlots.assign(cands, t, aspect, scale, 0.9);
-  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6);
-  const live = liveZones();
-  updatePedal(feet, t, scale, live);
-
-  const s = settings.sensitivity;
-  const hits = [];
-  hands.forEach((pt, i) => {
+  const scale = smoothScale ?? 0.3, live = liveZones(), tune = tuned(kind, settings.sensitivity);
+  handSlots.assign(cands, t, aspect, scale, 0.9).forEach((pt, i) => {
     if (!pt) return;
-    const st = stroke('h' + i, handSlots.gen[i]).update(pt, t, aspect, scale, tuned(kind, s));
+    const st = stroke(kind + i, handSlots.gen[i]).update(pt, t, aspect, scale, tune);
     if (!st) return;
     if (st.rejected) return miss(st.rejected, st.point);
     const z = zoneAt(live, st.point, false);
     if (!z) return miss('no drum here', st.point);
-    hits.push({ id: z.id, sound: z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, ...st });
+    hit(z.id, z.id === 'hihat' && pedalOpen ? 'hihatOpen' : z.id, st.velocity, st.point);
   });
+}
+
+function feetFromPose(p, t, aspect) {
+  const scale = smoothScale ?? 0.3, live = liveZones(), tune = tuned('foot', settings.sensitivity);
+  const feet = footSlots.assign(p.feet, t, aspect, scale, 0.6);
+  updatePedal(feet, t, scale, live);
   feet.forEach((pt, i) => {
     if (!pt) return;
-    const st = stroke('f' + i, footSlots.gen[i]).update(pt, t, aspect, scale, tuned('foot', s));
+    const st = stroke('f' + i, footSlots.gen[i]).update(pt, t, aspect, scale, tune);
     if (!st) return;
     if (st.rejected) return miss(st.rejected, st.point);
     const z = zoneAt(live, st.point, true);
     if (!z) return miss('no pedal here', st.point);
-    hits.push({ id: z.id, sound: z.id === 'hhpedal' ? 'chick' : z.id, ...st });
+    hit(z.id, z.id === 'hhpedal' ? 'chick' : z.id, st.velocity, st.point);
   });
-  for (const h of hits) hit(h.id, h.sound, h.velocity, h.point);
 }
 
 /** A stroke that didn't play: counted, and labelled on screen when debugging. */
@@ -378,8 +421,8 @@ let hudAt = 0;
 function updateHud(now) {
   if (now - hudAt < 250) return;
   hudAt = now;
-  while (stats.frames.length && now - stats.frames[0] > 1000) stats.frames.shift();
-  $('fps').textContent = `${stats.frames.length} fps · ${delegate || '…'} · ${video.videoWidth}×${video.videoHeight}`;
+  for (const a of [stats.cam, stats.pose]) while (a.length && now - a[0] > 1000) a.shift();
+  $('fps').textContent = `Camera ${stats.cam.length} fps · body ${stats.pose.length} fps`;
   const ms = $('missStats');
   ms.hidden = !settings.debug;
   if (settings.debug) {
@@ -389,7 +432,7 @@ function updateHud(now) {
     const top = Object.entries(why).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([r, n]) => `${r} ${n}`).join(', ');
     ms.textContent = `Last 10 s: ${played} played, ${misses.length} missed${top ? ' (' + top + ')' : ''}`;
   }
-  $('ms').textContent = `${stats.ms.toFixed(0)} ms tracking`;
+  $('ms').textContent = `${stats.ms.toFixed(0)} ms · ${delegate || '…'} ${where === 'background' ? 'in background' : 'on page'} · ${video.videoWidth}×${video.videoHeight}`;
   const seen = pose && now / 1000 - poseTime < 0.3;
   $('track').textContent = seen ? 'Tracking you' : 'Looking for you…';
   $('track').className = seen ? 'ok' : 'no';
@@ -596,7 +639,14 @@ canvas.addEventListener('pointercancel', endDrag);
 
 // Small hook for automated tests and console debugging.
 window.airdrums = {
-  feed(landmarks, tSec, aspect = 16 / 9, tipsFound = null) { handlePose(readPose(landmarks, aspect, false), tSec, tipsFound, aspect); },
+  feed(landmarks, tSec, aspect = 16 / 9, tipsFound = null) {
+    if (tipsFound?.length) lastTipT = tSec;
+    const m = settings.facing; settings.facing = 'environment'; // test poses are given unmirrored
+    onPose(landmarks, tSec * 1000, aspect);
+    settings.facing = m;
+    if (tipsFound?.length) handsUpdate(tipsFound, 'stick', tSec, aspect);
+  },
+  get engine() { return { where, delegate }; },
   hits: hitLog, settings,
   tap(id) { hit(id, id, 0.9, null); },
   get zones() { return liveZones(); },
